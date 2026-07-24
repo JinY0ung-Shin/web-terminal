@@ -1,0 +1,19 @@
+{
+  "name": "web-terminal",
+  "version": "1.0.0",
+  "description": "탭 기반 셀프호스팅 웹 터미널 — 브라우저(태블릿)에서 서버 쉘과 Claude Code 사용",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "license": "MIT",
+  "type": "commonjs",
+  "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "express": "^5.2.1",
+    "node-pty": "^1.1.0",
+    "ws": "^8.21.1"
+  }
+}

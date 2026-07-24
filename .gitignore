@@ -1,0 +1,7 @@
+node_modules/
+.token
+.auth.json
+.sessions.json
+.workspaces.json
+.uploads/
+*.log

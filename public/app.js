@@ -1,0 +1,489 @@
+'use strict';
+/* 웹 터미널 클라이언트 (멀티 워크스페이스)
+ * - 왼쪽 사이드바: 작업 폴더 목록, 클릭으로 전환 (폴더마다 독립 claude 세션)
+ * - 출력: xterm.js 터미널 / 입력: 하단 textarea (네이티브 IME → 한글 안 깨짐)
+ */
+
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+  const narrow = () => window.matchMedia('(max-width: 899px)').matches;
+
+  // ── 터미널 ───────────────────────────────────────────────────────────────
+  const savedFont = parseInt(localStorage.getItem('ccw_font') || '', 10);
+  const term = new Terminal({
+    fontSize: Number.isFinite(savedFont) ? savedFont : (isTouch ? 13 : 15),
+    fontFamily: "'JetBrains Mono', 'Cascadia Mono', 'D2Coding', Menlo, Consolas, monospace",
+    cursorBlink: true,
+    scrollback: 8000,
+    theme: {
+      background: '#0d1117',
+      foreground: '#e6edf3',
+      cursor: '#d97757',
+      selectionBackground: 'rgba(217,119,87,0.35)',
+    },
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open($('term'));
+
+  // ── 상태 ─────────────────────────────────────────────────────────────────
+  let ws = null;
+  let retryMs = 800;
+  let pingTimer = null;
+  let sessions = [];                 // [{id, dir, name, alive}]
+  let activeId = localStorage.getItem('ccw_active') || null;
+
+  const dot = $('dot'), conn = $('conn'), exitbar = $('exitbar');
+
+  function setStatus(state, text) {
+    dot.className = 'dot ' + state;
+    conn.textContent = text || '';
+  }
+  function send(obj) {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+  }
+
+  // ── 사이드바 ─────────────────────────────────────────────────────────────
+  const sidebar = $('sidebar'), scrim = $('scrim'), sblist = $('sblist');
+
+  function openDrawer(open) {
+    sidebar.classList.toggle('open', open);
+    scrim.classList.toggle('hidden', !open);
+  }
+  $('menuBtn').addEventListener('click', () => openDrawer(!sidebar.classList.contains('open')));
+  scrim.addEventListener('click', () => openDrawer(false));
+
+  let creatingShell = false;
+
+  async function newShell() {
+    if (creatingShell) return;
+    creatingShell = true;
+    try {
+      const r = await fetch('/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'shell' }),
+      });
+      const data = await r.json();
+      if (!r.ok) { alert(data.error || '추가 실패'); return; }
+      await refreshSessions();
+      attach(data.id);
+    } catch {} finally {
+      creatingShell = false;
+    }
+  }
+
+  function updateTitle() {
+    const s = sessions.find((x) => x.id === activeId);
+    if (!s) return;
+    const nm = (s.kind === 'shell' ? '$ ' : '') + s.name;
+    $('title').textContent = nm;
+    document.title = `${nm} — 웹 터미널`;
+  }
+
+  async function refreshSessions() {
+    try {
+      const r = await fetch('/api/sessions');
+      if (r.status === 401) { location.reload(); return; }
+      sessions = await r.json();
+    } catch { return; }
+    renderSidebar();
+    updateTitle();
+    if (!sessions.find((s) => s.id === activeId)) {
+      if (sessions.length) attach(sessions[0].id);
+      else newShell(); // 탭이 하나도 없으면 쉘 하나 자동 생성
+    }
+  }
+
+  function renderSidebar() {
+    sblist.innerHTML = '';
+    for (const s of sessions) {
+      const item = document.createElement('div');
+      item.className = 'sb-item' + (s.id === activeId ? ' active' : '');
+      item.title = s.cwd || s.dir;
+
+      const d = document.createElement('span');
+      d.className = 'sb-dot' + (s.alive ? ' on' : '');
+      const name = document.createElement('span');
+      name.className = 'sb-name';
+      name.textContent = s.name;
+      if (s.kind === 'shell') {
+        const k = document.createElement('span');
+        k.className = 'sb-kind';
+        k.textContent = '$';
+        name.prepend(k);
+      }
+      const del = document.createElement('button');
+      del.className = 'sb-del';
+      del.textContent = '✕';
+      del.title = '목록에서 제거 (세션 종료)';
+      del.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (!confirm(`"${s.name}" 탭을 닫을까요? (세션 종료)\n${s.cwd || s.dir}`)) return;
+        await fetch('/api/sessions/' + s.id, { method: 'DELETE' });
+        refreshSessions();
+      });
+
+      item.append(d, name, del);
+      item.addEventListener('click', () => attach(s.id));
+      sblist.appendChild(item);
+    }
+  }
+
+  function attach(id) {
+    activeId = id;
+    localStorage.setItem('ccw_active', id);
+    renderSidebar();
+    updateTitle();
+    exitbar.classList.add('hidden');
+    send({ t: 'attach', id });
+    if (narrow()) openDrawer(false);
+    sendResize();
+  }
+
+  $('addWs').addEventListener('click', newShell);
+
+  // ── WebSocket ────────────────────────────────────────────────────────────
+  function connect() {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(`${proto}://${location.host}/ws`);
+
+    ws.onopen = () => {
+      retryMs = 800;
+      setStatus('on', '연결됨');
+      clearInterval(pingTimer);
+      pingTimer = setInterval(() => send({ t: 'ping' }), 30000);
+      if (activeId) { send({ t: 'attach', id: activeId }); sendResize(); }
+    };
+
+    ws.onmessage = (ev) => {
+      let m;
+      try { m = JSON.parse(ev.data); } catch { return; }
+      switch (m.t) {
+        case 'hello': {
+          term.reset();
+          exitbar.classList.add('hidden');
+          const base = (m.cwd || m.dir || '').split('/').filter(Boolean).pop() || 'claude';
+          const nm = (m.kind === 'shell' ? '$ ' : '') + base;
+          $('title').textContent = nm;
+          document.title = `${nm} — 웹 터미널`;
+          break;
+        }
+        case 'data':
+          term.write(m.d);
+          break;
+        case 'reset':
+          term.reset();
+          exitbar.classList.add('hidden');
+          break;
+        case 'exit':
+          exitbar.classList.remove('hidden');
+          break;
+        case 'sessions_changed':
+          refreshSessions();
+          break;
+        case 'attach_error':
+          refreshSessions();
+          break;
+      }
+    };
+
+    ws.onclose = () => {
+      setStatus('off', '재연결 중…');
+      clearInterval(pingTimer);
+      setTimeout(connect, retryMs);
+      retryMs = Math.min(retryMs * 1.7, 8000);
+    };
+    ws.onerror = () => { try { ws.close(); } catch {} };
+  }
+
+  // ── 크기 맞춤 ────────────────────────────────────────────────────────────
+  let resizeTimer = null;
+  function fitNow() { try { fit.fit(); } catch {} }
+  function sendResize() {
+    fitNow();
+    send({ t: 'resize', cols: term.cols, rows: term.rows });
+  }
+  function scheduleResize() {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(sendResize, 150);
+  }
+  window.addEventListener('resize', scheduleResize);
+  window.addEventListener('orientationchange', scheduleResize);
+
+  if (window.visualViewport) {
+    const vv = window.visualViewport;
+    const adjust = () => {
+      document.documentElement.style.setProperty('--vvh', vv.height + 'px');
+      scheduleResize();
+    };
+    vv.addEventListener('resize', adjust);
+    adjust();
+  }
+
+  term.onData((d) => send({ t: 'input', d }));
+
+  // ── 입력창 (IME 안전) ────────────────────────────────────────────────────
+  const input = $('input');
+  const enterSend = $('enterSend');
+  enterSend.checked = localStorage.getItem('ccw_enterSend') !== '0';
+  enterSend.addEventListener('change', () => {
+    localStorage.setItem('ccw_enterSend', enterSend.checked ? '1' : '0');
+  });
+
+  function autosize() {
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, 140) + 'px';
+  }
+  input.addEventListener('input', autosize);
+
+  function submit() {
+    send({ t: 'submit', text: input.value });
+    input.value = '';
+    autosize();
+    input.focus();
+  }
+
+  input.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return; // 한글 조합 중 Enter 무시
+    if (e.key === 'Enter' && !e.shiftKey && enterSend.checked) {
+      e.preventDefault();
+      submit();
+    }
+  });
+
+  const sendBtn = $('send');
+  sendBtn.addEventListener('pointerdown', (e) => e.preventDefault());
+  sendBtn.addEventListener('click', submit);
+
+  // ── 단축키 버튼 ──────────────────────────────────────────────────────────
+  for (const btn of document.querySelectorAll('#keys button[data-key]')) {
+    btn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      send({ t: 'key', name: btn.dataset.key });
+    });
+    btn.addEventListener('click', (e) => e.preventDefault());
+  }
+
+  // ── 토스트 ───────────────────────────────────────────────────────────────
+  const toastEl = $('toast');
+  let toastTimer = null;
+  function toast(msg, ms = 2400) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), ms);
+  }
+
+  // ── 파일 업로드 → 경로 자동 입력 (스크린샷 등을 Claude에 전달) ──────────
+  const UPLOAD_MAX = 30 * 1024 * 1024;
+
+  function insertAtCursor(text) {
+    const s = input.selectionStart ?? input.value.length;
+    const e = input.selectionEnd ?? s;
+    input.value = input.value.slice(0, s) + text + input.value.slice(e);
+    input.selectionStart = input.selectionEnd = s + text.length;
+    autosize();
+  }
+
+  // 경로를 입력 중인 곳(입력창 or 터미널)에 끼워 넣음
+  function insertPathRef(p) {
+    const t = (/\s/.test(p) ? `'${p}'` : p) + ' ';
+    if (composerOn) { insertAtCursor(t); input.focus(); }
+    else send({ t: 'type', text: t });
+  }
+
+  function typeText(t) {
+    if (!t) return;
+    if (composerOn) { insertAtCursor(t); input.focus(); }
+    else send({ t: 'type', text: t });
+  }
+
+  async function uploadFiles(files) {
+    if (!files || !files.length) return;
+    if (!activeId) { toast('연결된 세션이 없습니다'); return; }
+    for (const f of files) {
+      if (f.size > UPLOAD_MAX) { toast(`30MB 초과: ${f.name}`); continue; }
+      toast(`업로드 중… ${f.name || '클립보드 이미지'}`);
+      try {
+        const r = await fetch('/api/upload?id=' + encodeURIComponent(activeId), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-Filename': encodeURIComponent(f.name || 'clipboard.png'),
+          },
+          body: f,
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) { toast(data.error || `업로드 실패 (${r.status})`); continue; }
+        insertPathRef(data.path);
+        toast(`경로 입력됨: ${data.name}`);
+      } catch { toast('업로드 실패 (네트워크)'); }
+    }
+  }
+
+  // 붙여넣기에 파일(스크린샷)이 들어 있으면 업로드로 처리 (텍스트는 기존 동작 유지)
+  document.addEventListener('paste', (e) => {
+    const files = Array.from((e.clipboardData && e.clipboardData.files) || []);
+    if (files.length) { e.preventDefault(); uploadFiles(files); }
+  });
+
+  // 드래그&드롭 업로드
+  {
+    const main = $('main');
+    let depth = 0;
+    main.addEventListener('dragenter', (e) => {
+      if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
+      e.preventDefault();
+      depth++;
+      main.classList.add('drop-hover');
+    });
+    main.addEventListener('dragover', (e) => e.preventDefault());
+    main.addEventListener('dragleave', () => {
+      if (--depth <= 0) { depth = 0; main.classList.remove('drop-hover'); }
+    });
+    main.addEventListener('drop', (e) => {
+      e.preventDefault();
+      depth = 0;
+      main.classList.remove('drop-hover');
+      uploadFiles(Array.from(e.dataTransfer.files || []));
+    });
+  }
+
+  // 📎 파일 선택 업로드
+  const fileInput = $('fileInput');
+  $('attachBtn').addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', () => {
+    uploadFiles(Array.from(fileInput.files || []));
+    fileInput.value = '';
+  });
+
+  // ── 클립보드 ─────────────────────────────────────────────────────────────
+  // 📋 붙여넣기 버튼: 이미지가 들어 있으면 업로드, 텍스트면 그대로 입력
+  async function pasteFromClipboard() {
+    try {
+      if (navigator.clipboard && navigator.clipboard.read) {
+        const items = await navigator.clipboard.read();
+        let done = false;
+        for (const it of items) {
+          const img = it.types.find((t) => t.startsWith('image/'));
+          if (img) {
+            const blob = await it.getType(img);
+            const ext = (img.split('/')[1] || 'png').replace('+xml', '');
+            await uploadFiles([new File([blob], 'clipboard.' + ext, { type: img })]);
+            done = true;
+          } else if (it.types.includes('text/plain')) {
+            typeText(await (await it.getType('text/plain')).text());
+            done = true;
+          }
+        }
+        if (!done) toast('클립보드가 비어 있습니다');
+      } else if (navigator.clipboard && navigator.clipboard.readText) {
+        typeText(await navigator.clipboard.readText());
+      } else {
+        toast('클립보드 읽기 미지원 — HTTPS 또는 localhost 접속에서만 가능합니다');
+      }
+    } catch {
+      toast('클립보드 접근이 거부되었습니다');
+    }
+  }
+  const pasteBtn = $('pasteBtn');
+  pasteBtn.addEventListener('pointerdown', (e) => e.preventDefault());
+  pasteBtn.addEventListener('click', pasteFromClipboard);
+
+  // 터미널에서 드래그로 선택하면 자동 복사
+  let selTimer = null;
+  term.onSelectionChange(() => {
+    clearTimeout(selTimer);
+    selTimer = setTimeout(() => {
+      const sel = term.getSelection();
+      if (!sel || !(navigator.clipboard && navigator.clipboard.writeText)) return;
+      navigator.clipboard.writeText(sel).then(() => toast('선택 영역 복사됨'), () => {});
+    }, 350);
+  });
+
+  // ── 화면 꺼짐 방지 (Wake Lock) ───────────────────────────────────────────
+  const wakeBtn = $('wakeBtn');
+  let wakeLock = null;
+  let wakeOn = localStorage.getItem('ccw_wake') === '1';
+  async function applyWakeLock() {
+    wakeBtn.classList.toggle('toggled', wakeOn);
+    if (wakeOn && !wakeLock && document.visibilityState === 'visible') {
+      try {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; });
+      } catch {
+        wakeOn = false;
+        localStorage.setItem('ccw_wake', '0');
+        wakeBtn.classList.remove('toggled');
+        toast('화면 꺼짐 방지를 켤 수 없습니다');
+      }
+    } else if (!wakeOn && wakeLock) {
+      try { wakeLock.release(); } catch {}
+      wakeLock = null;
+    }
+  }
+  if ('wakeLock' in navigator) {
+    wakeBtn.addEventListener('click', () => {
+      wakeOn = !wakeOn;
+      localStorage.setItem('ccw_wake', wakeOn ? '1' : '0');
+      toast(wakeOn ? '화면 꺼짐 방지 켜짐' : '화면 꺼짐 방지 꺼짐');
+      applyWakeLock();
+    });
+    // 탭을 벗어나면 OS가 잠금을 해제하므로 돌아올 때 다시 요청
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') applyWakeLock();
+    });
+    applyWakeLock();
+  } else {
+    wakeBtn.style.display = 'none';
+  }
+
+  // ── 입력창 표시/숨김 (기본: 숨김 — 터미널에 직접 입력) ──────────────────
+  let composerOn = localStorage.getItem('ccw_composer') === '1';
+  function applyComposer() {
+    document.body.classList.toggle('no-composer', !composerOn);
+    $('composerToggle').classList.toggle('toggled', composerOn);
+    if (isTouch && term.textarea) {
+      // 입력창 사용 중엔 터미널 탭 시 소프트 키보드가 안 뜨게, 직접 입력 모드에선 뜨게
+      if (composerOn) term.textarea.setAttribute('inputmode', 'none');
+      else term.textarea.removeAttribute('inputmode');
+    }
+    scheduleResize();
+  }
+  $('composerToggle').addEventListener('click', () => {
+    composerOn = !composerOn;
+    localStorage.setItem('ccw_composer', composerOn ? '1' : '0');
+    applyComposer();
+    if (composerOn) input.focus();
+  });
+
+  // ── 글자 크기 ────────────────────────────────────────────────────────────
+  function bumpFont(delta) {
+    const size = Math.max(9, Math.min(26, term.options.fontSize + delta));
+    term.options.fontSize = size;
+    localStorage.setItem('ccw_font', String(size));
+    sendResize();
+  }
+  $('fontPlus').addEventListener('click', () => bumpFont(1));
+  $('fontMinus').addEventListener('click', () => bumpFont(-1));
+
+  // ── 재시작 ───────────────────────────────────────────────────────────────
+  $('restart').addEventListener('click', () => send({ t: 'restart' }));
+
+  // ── 시작 ─────────────────────────────────────────────────────────────────
+  // PWA 서비스워커 (설치 요건 — HTTPS/localhost에서만 동작)
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+
+  setStatus('off', '연결 중…');
+  applyComposer();
+  fitNow();
+  refreshSessions().then(() => {
+    if (!activeId && sessions.length) activeId = sessions[0].id;
+    connect();
+  });
+  setInterval(refreshSessions, 7000); // 탭 이름(현재 폴더)·상태 주기 갱신
+})();
