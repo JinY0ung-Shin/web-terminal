@@ -1,7 +1,7 @@
 {
   "name": "web-terminal",
   "version": "1.0.0",
-  "description": "탭 기반 셀프호스팅 웹 터미널 — 브라우저(태블릿)에서 서버 쉘과 Claude Code 사용",
+  "description": "Tab-based self-hosted web terminal — use your server's shell and Claude Code from a tablet browser",
   "private": true,
   "main": "server.js",
   "scripts": {
