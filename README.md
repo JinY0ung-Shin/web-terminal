@@ -6,6 +6,7 @@ A self-hosted web terminal for using your server's shell and **Claude Code** fro
 
 - **Manage terminal tabs in the left sidebar** — add one instantly with "+ New shell"; each tab is an independent session. Tab names **automatically follow the shell's current directory** (`cd` renames the tab)
 - `cd` to any folder in the shell and run `claude` → full Claude Code TUI (permission prompts, plan mode, etc. — driven with the Esc/arrow/Tab buttons). Since it's the interactive CLI, **subscription billing still applies** (no separate API costs)
+- **Touch scrolling inside TUI apps**: swipes in alternate-screen apps (Claude Code, `less`, `vim`, …) are bridged to mouse-wheel events, so scrolling back through Claude Code's previous output works on tablets too
 - Direct terminal typing by default. **If IME input (e.g. Korean) gets garbled, tap ⌨** to enable the bottom IME-safe composer (native browser IME → compositions never break)
 - **The first visitor sets the admin password** (login lasts 30 days, brute-force lockout included)
 - Sessions survive disconnects; the screen is restored on reconnect, and multiple devices mirror the same session

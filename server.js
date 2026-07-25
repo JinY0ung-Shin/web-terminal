@@ -365,10 +365,11 @@ function writePty(w, d) {
 
 function nudgeRepaint(w) {
   if (!w || !w.alive || !w.pty) return;
-  const { cols, rows } = w;
   try {
-    w.pty.resize(cols, rows + 1);
-    setTimeout(() => { try { w.pty.resize(cols, rows); } catch {} }, 60);
+    w.pty.resize(w.cols, w.rows + 1);
+    // 되돌릴 때는 그 시점의 w.cols/w.rows를 다시 읽는다 — 캡처해두면 그 사이
+    // 도착한 클라이언트 resize를 옛 크기로 덮어써서 TUI가 화면 일부만 쓰게 됨
+    setTimeout(() => { try { if (w.alive && w.pty) w.pty.resize(w.cols, w.rows); } catch {} }, 60);
   } catch {}
 }
 

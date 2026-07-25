@@ -142,6 +142,9 @@
     sendResize();
   }
 
+    // 서버가 attach 시 리페인트용으로 pty 크기를 흔드는 것과 경합할 수 있어
+    // 잠시 후 실제 크기를 한 번 더 밀어넣는다
+    setTimeout(sendResize, 350);
   $('addWs').addEventListener('click', newShell);
 
   // ── WebSocket ────────────────────────────────────────────────────────────
@@ -154,7 +157,11 @@
       setStatus('on', '연결됨');
       clearInterval(pingTimer);
       pingTimer = setInterval(() => send({ t: 'ping' }), 30000);
-      if (activeId) { send({ t: 'attach', id: activeId }); sendResize(); }
+      if (activeId) {
+        send({ t: 'attach', id: activeId });
+        sendResize();
+        setTimeout(sendResize, 350); // attach 직후 nudge와의 경합 대비 재전송
+      }
     };
 
     ws.onmessage = (ev) => {
@@ -202,9 +209,11 @@
   let resizeTimer = null;
   function fitNow() { try { fit.fit(); } catch {} }
   function sendResize() {
+  let sentSize = { cols: 0, rows: 0 };
     fitNow();
     send({ t: 'resize', cols: term.cols, rows: term.rows });
   }
+    sentSize = { cols: term.cols, rows: term.rows };
   function scheduleResize() {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(sendResize, 150);
@@ -226,6 +235,46 @@
 
   // ── 입력창 (IME 안전) ────────────────────────────────────────────────────
   const input = $('input');
+  // ── 터치 스크롤 브리지 ───────────────────────────────────────────────────
+  // Claude Code 같은 TUI는 대체 화면(alt screen)에서 마우스 트래킹으로 자체
+  // 스크롤을 처리하므로, 터치 스와이프가 (비어 있는) xterm 스크롤백만 긁고
+  // 앱에는 전달되지 않아 이전 출력을 볼 수 없음. 터치 이동을 합성 wheel
+  // 이벤트로 바꿔 xterm에 넣어주면 ① 마우스 트래킹 앱(claude)엔 휠 마우스
+  // 리포트로 전달되고 ② 그 외 TUI(less/vim)엔 xterm이 방향키로 변환해 준다.
+  {
+    const termEl = $('term');
+    let panY = null, panLine = 16;
+    termEl.addEventListener('touchstart', (e) => {
+      panY = null;
+      if (e.touches.length !== 1) return;
+      if (term.buffer.active.type !== 'alternate') return; // 일반 버퍼는 네이티브 스크롤 유지
+      panY = e.touches[0].clientY;
+      panLine = Math.max(8, termEl.clientHeight / (term.rows || 24));
+    }, { passive: true });
+    termEl.addEventListener('touchmove', (e) => {
+      if (panY == null) return;
+      if (term.buffer.active.type !== 'alternate') { panY = null; return; }
+      e.preventDefault(); // 페이지 스크롤/바운스 방지
+      const t = e.touches[0];
+      const steps = Math.trunc((panY - t.clientY) / panLine); // 손가락 위로 = 아래로 스크롤
+      if (!steps) return;
+      panY -= steps * panLine;
+      const target = term.element.querySelector('.xterm-screen') || termEl;
+      const dir = steps > 0 ? 1 : -1;
+      // 줄 단위(deltaMode:1)로 보내야 xterm의 픽셀 감쇠(|ΔY|<50 → ×0.3) 없이
+      // 이벤트 1개 = 휠 리포트 1개로 정확히 전달됨
+      for (let i = Math.min(Math.abs(steps), 40); i > 0; i--) {
+        target.dispatchEvent(new WheelEvent('wheel', {
+          deltaY: dir, deltaMode: 1, // DOM_DELTA_LINE
+          clientX: t.clientX, clientY: t.clientY,
+          bubbles: true, cancelable: true,
+        }));
+      }
+    }, { passive: false });
+    termEl.addEventListener('touchend', () => { panY = null; }, { passive: true });
+    termEl.addEventListener('touchcancel', () => { panY = null; }, { passive: true });
+  }
+
   const enterSend = $('enterSend');
   enterSend.checked = localStorage.getItem('ccw_enterSend') !== '0';
   enterSend.addEventListener('change', () => {
@@ -485,5 +534,11 @@
     if (!activeId && sessions.length) activeId = sessions[0].id;
     connect();
   });
-  setInterval(refreshSessions, 7000); // 탭 이름(현재 폴더)·상태 주기 갱신
+  setInterval(() => {
+    refreshSessions();
+    // 크기 자가 복구: 리사이즈 이벤트를 놓쳤거나 서버 쪽에서 덮어쓴 경우
+    // 실제 크기와 마지막 전송값이 다르면 다시 보낸다
+    fitNow();
+    if (term.cols !== sentSize.cols || term.rows !== sentSize.rows) sendResize();
+  }, 7000); // 탭 이름(현재 폴더)·상태 주기 갱신
 })();
