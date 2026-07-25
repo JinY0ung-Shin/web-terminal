@@ -41,7 +41,9 @@
     conn.textContent = text || '';
   }
   function send(obj) {
-    if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+    if (!ws || ws.readyState !== 1) return false; // 끊긴 상태 — 호출한 쪽이 판단
+    ws.send(JSON.stringify(obj));
+    return true;
   }
 
   // ── 사이드바 ─────────────────────────────────────────────────────────────
@@ -140,11 +142,11 @@
     send({ t: 'attach', id });
     if (narrow()) openDrawer(false);
     sendResize();
-  }
-
     // 서버가 attach 시 리페인트용으로 pty 크기를 흔드는 것과 경합할 수 있어
     // 잠시 후 실제 크기를 한 번 더 밀어넣는다
     setTimeout(sendResize, 350);
+  }
+
   $('addWs').addEventListener('click', newShell);
 
   // ── WebSocket ────────────────────────────────────────────────────────────
@@ -207,13 +209,13 @@
 
   // ── 크기 맞춤 ────────────────────────────────────────────────────────────
   let resizeTimer = null;
+  let sentSize = { cols: 0, rows: 0 };
   function fitNow() { try { fit.fit(); } catch {} }
   function sendResize() {
-  let sentSize = { cols: 0, rows: 0 };
     fitNow();
+    sentSize = { cols: term.cols, rows: term.rows };
     send({ t: 'resize', cols: term.cols, rows: term.rows });
   }
-    sentSize = { cols: term.cols, rows: term.rows };
   function scheduleResize() {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(sendResize, 150);
@@ -233,8 +235,6 @@
 
   term.onData((d) => send({ t: 'input', d }));
 
-  // ── 입력창 (IME 안전) ────────────────────────────────────────────────────
-  const input = $('input');
   // ── 터치 스크롤 브리지 ───────────────────────────────────────────────────
   // Claude Code 같은 TUI는 대체 화면(alt screen)에서 마우스 트래킹으로 자체
   // 스크롤을 처리하므로, 터치 스와이프가 (비어 있는) xterm 스크롤백만 긁고
@@ -275,11 +275,19 @@
     termEl.addEventListener('touchcancel', () => { panY = null; }, { passive: true });
   }
 
+  // ── 입력창 (IME 안전) ────────────────────────────────────────────────────
+  const input = $('input');
   const enterSend = $('enterSend');
   enterSend.checked = localStorage.getItem('ccw_enterSend') !== '0';
+  function applyEnterHint() {
+    // 소프트 키보드의 엔터키 모양을 실제 동작에 맞춤
+    input.setAttribute('enterkeyhint', enterSend.checked ? 'send' : 'enter');
+  }
   enterSend.addEventListener('change', () => {
     localStorage.setItem('ccw_enterSend', enterSend.checked ? '1' : '0');
+    applyEnterHint();
   });
+  applyEnterHint();
 
   function autosize() {
     input.style.height = 'auto';
@@ -287,10 +295,39 @@
   }
   input.addEventListener('input', autosize);
 
-  function submit() {
-    send({ t: 'submit', text: input.value });
+  // IME 조합 상태 추적 — 조합 중에 value를 비우면 IME 내부 버퍼와 어긋나서
+  // 다음 입력 때 마지막 음절이 되살아난다(한글 재조합 버그). 확정시킨 뒤 보낸다.
+  let composing = false, pendingSubmit = false, commitTimer = null;
+  input.addEventListener('compositionstart', () => { composing = true; });
+  input.addEventListener('compositionend', () => {
+    composing = false;
+    clearTimeout(commitTimer);
+    if (pendingSubmit) { pendingSubmit = false; setTimeout(submitNow, 0); }
+  });
+
+  function submitNow() {
+    const text = input.value;
+    if (!send({ t: 'submit', text })) { // 끊겼으면 입력 내용을 지우지 않는다
+      toast('연결이 끊겼습니다 — 재연결 후 다시 전송하세요');
+      return;
+    }
     input.value = '';
     autosize();
+    input.focus();
+  }
+
+  function submit() {
+    if (!composing) { submitNow(); return; }
+    // 조합 중이면 blur로 먼저 확정시키고(→ compositionend) 곧바로 포커스를 되돌려
+    // 소프트 키보드를 유지한다. compositionend가 안 오는 IME 대비 안전망 타이머.
+    pendingSubmit = true;
+    clearTimeout(commitTimer);
+    commitTimer = setTimeout(() => {
+      if (!pendingSubmit) return;
+      pendingSubmit = false; composing = false;
+      submitNow();
+    }, 150);
+    input.blur();
     input.focus();
   }
 
@@ -338,15 +375,13 @@
 
   // 경로를 입력 중인 곳(입력창 or 터미널)에 끼워 넣음
   function insertPathRef(p) {
-    const t = (/\s/.test(p) ? `'${p}'` : p) + ' ';
-    if (composerOn) { insertAtCursor(t); input.focus(); }
-    else send({ t: 'type', text: t });
+    typeText((/\s/.test(p) ? `'${p}'` : p) + ' ');
   }
 
   function typeText(t) {
     if (!t) return;
     if (composerOn) { insertAtCursor(t); input.focus(); }
-    else send({ t: 'type', text: t });
+    else if (!send({ t: 'type', text: t })) toast('연결이 끊겼습니다');
   }
 
   async function uploadFiles(files) {

@@ -346,7 +346,10 @@ function startPty(w) {
   });
   w.pty = p;
   w.alive = true;
+  w.bracketed = false; // 새 프로세스는 bracketed paste 꺼진 상태에서 시작
+  w.modeTail = '';
   p.onData((d) => {
+    trackBracketedPaste(w, d);
     w.buffer = (w.buffer + d).slice(-BUFFER_MAX);
     broadcastTo(w.id, { t: 'data', d });
   });
@@ -371,6 +374,29 @@ function nudgeRepaint(w) {
     // 도착한 클라이언트 resize를 옛 크기로 덮어써서 TUI가 화면 일부만 쓰게 됨
     setTimeout(() => { try { if (w.alive && w.pty) w.pty.resize(w.cols, w.rows); } catch {} }, 60);
   } catch {}
+}
+
+// pty 출력에서 bracketed paste 모드(ESC[?2004h/l)를 추적한다.
+// 모드를 켜지 않은 프로그램(cat, read, 일부 REPL)에 ESC[200~ 를 보내면
+// 이스케이프가 그대로 글자로 박히므로, 켜져 있을 때만 감싸기 위함.
+function trackBracketedPaste(w, d) {
+  const s = (w.modeTail || '') + d;
+  const re = /\x1b\[\?([\d;]+)([hl])/g;
+  let m;
+  while ((m = re.exec(s))) {
+    if (m[1].split(';').includes('2004')) w.bracketed = m[2] === 'h';
+  }
+  // 청크 경계에서 잘린 시퀀스만 다음 청크에 이어붙인다 (완성된 건 다시 세지 않음)
+  const tail = s.slice(-24);
+  const i = tail.lastIndexOf('\x1b');
+  w.modeTail = i >= 0 && /^\x1b\[?[\d;?]*$/.test(tail.slice(i)) ? tail.slice(i) : '';
+}
+
+// 텍스트를 pty에 주입 — 상대가 bracketed paste를 지원하면 감싸고, 아니면 생짜로.
+// 생짜일 때 줄바꿈은 터미널이 Enter로 보내는 CR로 바꾼다.
+function pasteText(w, text) {
+  if (w.bracketed) writePty(w, '\x1b[200~' + text + '\x1b[201~');
+  else writePty(w, text.replace(/\r\n|\n/g, '\r'));
 }
 
 // ── 워크스페이스 API ──
@@ -518,7 +544,7 @@ wss.on('connection', (ws) => {
       case 'submit': {
         const text = String(m.text ?? '');
         if (text) {
-          writePty(w, '\x1b[200~' + text + '\x1b[201~');
+          pasteText(w, text);
           setTimeout(() => writePty(w, '\r'), 40);
         } else {
           writePty(w, '\r');
@@ -527,7 +553,7 @@ wss.on('connection', (ws) => {
       }
       case 'type': {
         const text = String(m.text ?? '');
-        if (text) writePty(w, '\x1b[200~' + text + '\x1b[201~');
+        if (text) pasteText(w, text);
         break;
       }
       case 'key': {
