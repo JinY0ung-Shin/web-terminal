@@ -352,6 +352,25 @@
     btn.addEventListener('click', (e) => e.preventDefault());
   }
 
+  // ── 키보드 단축키 ────────────────────────────────────────────────────────
+  // Ctrl+Tab / Ctrl+Shift+Tab 으로 탭 순환. xterm이 자기 textarea에서 키를 먼저
+  // 처리해 pty로 흘려보내므로, document 캡처 단계에서 가로채 stopPropagation 한다.
+  function cycleTab(delta) {
+    if (sessions.length < 2) return;
+    const i = sessions.findIndex((s) => s.id === activeId);
+    const next = sessions[((i < 0 ? 0 : i + delta) + sessions.length) % sessions.length];
+    if (!next) return;
+    attach(next.id);
+    toast((next.kind === 'shell' ? '$ ' : '') + next.name);
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab' || !e.ctrlKey || e.altKey || e.metaKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    cycleTab(e.shiftKey ? -1 : 1);
+  }, true);
+
   // ── 토스트 ───────────────────────────────────────────────────────────────
   const toastEl = $('toast');
   let toastTimer = null;

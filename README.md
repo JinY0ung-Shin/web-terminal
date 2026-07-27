@@ -4,7 +4,7 @@ A self-hosted web terminal for using your server's shell and **Claude Code** fro
 
 > Note: the app UI is currently Korean-only.
 
-- **Manage terminal tabs in the left sidebar** — add one instantly with "+ New shell"; each tab is an independent session. Tab names **automatically follow the shell's current directory** (`cd` renames the tab)
+- **Manage terminal tabs in the left sidebar** — add one instantly with "+ New shell"; each tab is an independent session. Tab names **automatically follow the shell's current directory** (`cd` renames the tab). **Ctrl+Tab / Ctrl+Shift+Tab** cycles through tabs (browsers reserve Ctrl+Tab inside a normal browser tab, so this works in the installed PWA or in fullscreen)
 - `cd` to any folder in the shell and run `claude` → full Claude Code TUI (permission prompts, plan mode, etc. — driven with the Esc/arrow/Tab buttons). Since it's the interactive CLI, **subscription billing still applies** (no separate API costs)
 - **Touch scrolling inside TUI apps**: swipes in alternate-screen apps (Claude Code, `less`, `vim`, …) are bridged to mouse-wheel events, so scrolling back through Claude Code's previous output works on tablets too
 - Direct terminal typing by default. **If IME input (e.g. Korean) gets garbled, tap ⌨** to enable the bottom IME-safe composer (native browser IME → compositions never break)
