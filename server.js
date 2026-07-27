@@ -281,8 +281,11 @@ function expandHome(p) {
   return String(p || '').replace(/^~(?=$|\/)/, os.homedir());
 }
 
+// 저장하는 dir은 "마지막으로 작업하던 폴더" — 만든 시점의 폴더가 아니라 현재 cwd다.
+// 서버를 재시작하면 pty는 어차피 새로 뜨는데, 그때 원래 폴더로 되돌아가 다시 cd 하게
+// 만들지 않으려는 것. (cwd 변화 감시 setInterval에서도 이 함수를 부른다)
 function persistWorkspaces() {
-  writeJson(WS_FILE, [...workspaces.values()].map((w) => ({ id: w.id, dir: w.dir, kind: w.kind })));
+  writeJson(WS_FILE, [...workspaces.values()].map((w) => ({ id: w.id, dir: liveCwd(w), kind: w.kind })));
 }
 
 function addWorkspace(dir, kind) {
@@ -303,14 +306,17 @@ function addWorkspace(dir, kind) {
   const saved = readJson(WS_FILE, null);
   if (Array.isArray(saved) && saved.length) {
     for (const s of saved) {
-      if (s && s.dir && fs.existsSync(s.dir)) {
-        workspaces.set(s.id, {
-          id: s.id, dir: s.dir,
-          kind: s.kind === 'shell' ? 'shell' : 'claude',
-          pty: null, buffer: '', modes: {}, alive: false, everStarted: false,
-          cols: 100, rows: 30,
-        });
-      }
+      if (!s || !s.id) continue;
+      // 저장된 폴더가 사라졌으면(임시 폴더에서 작업했거나 지웠거나) 탭을 버리지 않고
+      // 홈에서 되살린다 — 탭이 소리 없이 사라지는 편이 더 당황스럽다
+      const dir = s.dir && fs.existsSync(s.dir) ? s.dir : os.homedir();
+      if (s.dir && dir !== s.dir) console.log(`[복원] ${s.dir} 없음 → ${dir} 에서 시작`);
+      workspaces.set(s.id, {
+        id: s.id, dir,
+        kind: s.kind === 'shell' ? 'shell' : 'claude',
+        pty: null, buffer: '', modes: {}, alive: false, everStarted: false,
+        cols: 100, rows: 30,
+      });
     }
   }
   if (workspaces.size === 0) {
@@ -514,16 +520,19 @@ function broadcastAll(obj) {
   for (const c of wss.clients) if (c.readyState === 1) c.send(s);
 }
 
-// 쉘에서 cd 하면 사이드바 탭 이름이 바로 바뀌도록 cwd 변화를 감시 (3초 간격 푸시)
+// 쉘에서 cd 하면 사이드바 탭 이름이 바로 바뀌도록 cwd 변화를 감시 (3초 간격 푸시).
+// 바뀐 폴더는 목록 파일에도 남긴다 — 붙어 있는 클라이언트가 없어도 기록은 해야
+// 재시작 후 마지막 폴더에서 되살아난다. 푸시할 상대가 없을 때만 브로드캐스트를 건너뛴다.
 setInterval(() => {
-  if (wss.clients.size === 0) return;
   let changed = false;
   for (const w of workspaces.values()) {
     if (!w.alive) continue;
     const cwd = liveCwd(w);
     if (cwd !== w.lastCwd) { w.lastCwd = cwd; changed = true; }
   }
-  if (changed) broadcastAll({ t: 'sessions_changed' });
+  if (!changed) return;
+  persistWorkspaces();
+  if (wss.clients.size) broadcastAll({ t: 'sessions_changed' });
 }, 3000);
 
 const KEYS = {
