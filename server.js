@@ -290,7 +290,7 @@ function addWorkspace(dir, kind) {
     id: crypto.randomBytes(5).toString('hex'),
     dir,
     kind: kind === 'shell' ? 'shell' : 'claude',
-    pty: null, buffer: '', alive: false, everStarted: false,
+    pty: null, buffer: '', modes: {}, alive: false, everStarted: false,
     cols: 100, rows: 30,
   };
   workspaces.set(w.id, w);
@@ -307,7 +307,7 @@ function addWorkspace(dir, kind) {
         workspaces.set(s.id, {
           id: s.id, dir: s.dir,
           kind: s.kind === 'shell' ? 'shell' : 'claude',
-          pty: null, buffer: '', alive: false, everStarted: false,
+          pty: null, buffer: '', modes: {}, alive: false, everStarted: false,
           cols: 100, rows: 30,
         });
       }
@@ -346,10 +346,10 @@ function startPty(w) {
   });
   w.pty = p;
   w.alive = true;
-  w.bracketed = false; // 새 프로세스는 bracketed paste 꺼진 상태에서 시작
+  w.modes = {};  // 새 프로세스는 모든 DEC 사설 모드가 꺼진 상태에서 시작
   w.modeTail = '';
   p.onData((d) => {
-    trackBracketedPaste(w, d);
+    trackModes(w, d);
     w.buffer = (w.buffer + d).slice(-BUFFER_MAX);
     broadcastTo(w.id, { t: 'data', d });
   });
@@ -376,15 +376,27 @@ function nudgeRepaint(w) {
   } catch {}
 }
 
-// pty 출력에서 bracketed paste 모드(ESC[?2004h/l)를 추적한다.
-// 모드를 켜지 않은 프로그램(cat, read, 일부 REPL)에 ESC[200~ 를 보내면
-// 이스케이프가 그대로 글자로 박히므로, 켜져 있을 때만 감싸기 위함.
-function trackBracketedPaste(w, d) {
+// 재접속 리플레이로 되살려야 하는 "끈적한" DEC 사설 모드.
+// 한 번 켜면 계속 유효한데 선언은 대개 앱 시작 시 한 번뿐이라, 출력이 BUFFER_MAX를
+// 넘겨 버퍼 앞부분이 잘려 나가면 리플레이에서 영영 사라진다. 특히 ?1049(alt 스크린)는
+// SIGWINCH에도 재선언되지 않아 복구 수단이 아예 없다 — claude가 리사이즈마다 다시
+// 켜 주는 마우스 트래킹(?1000/1002/1003/1006)과 달리. 그래서 여기서 상태를 들고 있다가
+// attach 때 버퍼 앞에 다시 붙여 준다. (순서 유지: ?1049h가 먼저 나가야 뒤따르는
+// 버퍼가 alt 화면에 그려진다)
+const STICKY_MODES = ['1049', '1000', '1002', '1003', '1006', '2004'];
+
+// pty 출력에서 위 모드들의 on/off(ESC[?<n>h / l)를 추적한다.
+// ?2004(bracketed paste)는 붙여넣기를 감쌀지 판단하는 데도 쓴다 — 모드를 켜지 않은
+// 프로그램(cat, read, 일부 REPL)에 ESC[200~ 를 보내면 글자로 그대로 박히므로.
+function trackModes(w, d) {
   const s = (w.modeTail || '') + d;
   const re = /\x1b\[\?([\d;]+)([hl])/g;
   let m;
   while ((m = re.exec(s))) {
-    if (m[1].split(';').includes('2004')) w.bracketed = m[2] === 'h';
+    const on = m[2] === 'h';
+    for (const code of m[1].split(';')) {
+      if (STICKY_MODES.includes(code)) w.modes[code] = on;
+    }
   }
   // 청크 경계에서 잘린 시퀀스만 다음 청크에 이어붙인다 (완성된 건 다시 세지 않음)
   const tail = s.slice(-24);
@@ -392,10 +404,18 @@ function trackBracketedPaste(w, d) {
   w.modeTail = i >= 0 && /^\x1b\[?[\d;?]*$/.test(tail.slice(i)) ? tail.slice(i) : '';
 }
 
+// attach 리플레이 앞에 붙일 모드 재선언 시퀀스. 클라이언트는 직전에 term.reset()으로
+// 모든 모드가 기본값(꺼짐)이 되므로, 켜져 있는 것만 다시 켜면 된다.
+function modePrelude(w) {
+  let out = '';
+  for (const code of STICKY_MODES) if (w.modes && w.modes[code]) out += `\x1b[?${code}h`;
+  return out;
+}
+
 // 텍스트를 pty에 주입 — 상대가 bracketed paste를 지원하면 감싸고, 아니면 생짜로.
 // 생짜일 때 줄바꿈은 터미널이 Enter로 보내는 CR로 바꾼다.
 function pasteText(w, text) {
-  if (w.bracketed) writePty(w, '\x1b[200~' + text + '\x1b[201~');
+  if (w.modes && w.modes['2004']) writePty(w, '\x1b[200~' + text + '\x1b[201~');
   else writePty(w, text.replace(/\r\n|\n/g, '\r'));
 }
 
@@ -527,7 +547,9 @@ wss.on('connection', (ws) => {
       ws.wsId = w.id;
       if (!w.everStarted) startPty(w);
       ws.send(JSON.stringify({ t: 'hello', id: w.id, dir: w.dir, cwd: liveCwd(w), kind: w.kind, alive: w.alive }));
-      if (w.buffer) ws.send(JSON.stringify({ t: 'data', d: w.buffer }));
+      // 켜져 있던 모드를 먼저 복원한 뒤 화면을 리플레이한다 (modePrelude 주석 참고)
+      const replay = modePrelude(w) + w.buffer;
+      if (replay) ws.send(JSON.stringify({ t: 'data', d: replay }));
       if (!w.alive && w.everStarted) ws.send(JSON.stringify({ t: 'exit', code: null }));
       nudgeRepaint(w);
       return;

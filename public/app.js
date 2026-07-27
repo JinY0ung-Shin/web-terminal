@@ -244,16 +244,24 @@
   {
     const termEl = $('term');
     let panY = null, panLine = 16;
+
+    // 휠을 앱으로 넘겨야 하는 상태인지. alt 버퍼면 당연히 그렇고, 일반 버퍼라도 앱이
+    // 마우스 트래킹을 켜 뒀으면 휠은 앱 몫이다. 버퍼 타입만 보면, 리플레이에서
+    // ?1049h가 잘려 alt로 못 돌아간 세션(server.js STICKY_MODES 주석 참고)에서
+    // 브리지가 통째로 꺼져 스크롤이 먹통이 된다 — 트래킹 조건이 그걸 건져낸다.
+    const wheelBridge = () =>
+      term.buffer.active.type === 'alternate' || term.modes.mouseTrackingMode !== 'none';
+
     termEl.addEventListener('touchstart', (e) => {
       panY = null;
       if (e.touches.length !== 1) return;
-      if (term.buffer.active.type !== 'alternate') return; // 일반 버퍼는 네이티브 스크롤 유지
+      if (!wheelBridge()) return; // 스크롤백이 있는 평범한 쉘은 네이티브 스크롤 유지
       panY = e.touches[0].clientY;
       panLine = Math.max(8, termEl.clientHeight / (term.rows || 24));
     }, { passive: true });
     termEl.addEventListener('touchmove', (e) => {
       if (panY == null) return;
-      if (term.buffer.active.type !== 'alternate') { panY = null; return; }
+      if (!wheelBridge()) { panY = null; return; }
       e.preventDefault(); // 페이지 스크롤/바운스 방지
       const t = e.touches[0];
       const steps = Math.trunc((panY - t.clientY) / panLine); // 손가락 위로 = 아래로 스크롤
