@@ -189,8 +189,23 @@ header {
   flex: 1 1 auto;
   min-height: 0;
   padding: 4px 2px 0 6px;
+  position: relative;
 }
 #term .xterm { height: 100%; }
+
+/* 블록 선택 모드: 터치 제스처를 스크롤 대신 선택에 사용 */
+#term.selecting { touch-action: none; }
+#term.selecting .xterm { cursor: text; }
+#term.selecting::after {
+  content: '';
+  position: absolute;
+  inset: 2px;
+  border: 2px dashed var(--accent);
+  border-radius: 8px;
+  opacity: 0.55;
+  pointer-events: none;
+  z-index: 5;
+}
 
 /* 파일 드래그 중 표시 */
 #main.drop-hover #term {

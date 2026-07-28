@@ -12,6 +12,7 @@ A self-hosted web terminal for using your server's shell and **Claude Code** fro
 - Sessions survive disconnects; the screen is restored on reconnect, and multiple devices mirror the same session
 - **File/image upload → path auto-typed**: paste, drag & drop, or the 📎 button; files land in the session folder's `.uploads/` and the path is typed for you → show screenshots to Claude instantly
 - **Clipboard integration**: drag-select in the terminal to auto-copy, paste with 📋 (images are routed to upload) — works over HTTPS or localhost (SSH forwarding)
+- **🔲 Block-select mode for touch**: tap 🔲 and drag over any range of terminal text to select and copy it — works even inside mouse-tracking TUIs (Claude Code), where drags normally go to the app instead of selecting
 - **PWA**: install to the tablet home screen for a fullscreen, address-bar-free app. The 🔆 button keeps the screen awake
 
 ## Run
@@ -111,6 +112,7 @@ New-NetFirewallRule -DisplayName "web-terminal" -Direction Inbound -Protocol TCP
 - **Show images to Claude**: copy a screenshot and hit 📋 (or Ctrl+V); for files use 📎 or drag & drop — saved to `.uploads/` with the path auto-typed, so just press Enter
 - **Install to home screen (PWA)**: open via `http://localhost:38080` (SSH forwarding) or Tailscale HTTPS → browser menu → "Add to Home screen / Install app". Runs fullscreen once installed
 - **🔆 button**: keeps the screen awake while Claude grinds through something long (HTTPS or localhost only)
+- **🔲 button (copy text)**: enters block-select mode — drag across the range you want (finger or mouse) and it's copied to the clipboard automatically, then the mode turns itself off. A plain tap keeps the mode on so you can retry; tap 🔲 again to cancel
 - Multi-line input (with the composer on): uncheck "Enter to send" or use Shift+Enter
 - To create a claude-kind tab directly: `curl -X POST localhost:38080/api/sessions -H 'Content-Type: application/json' -d '{"dir":"~/project","kind":"claude"}'` (login cookie required) — usually running `claude` in a shell tab is simpler
 

@@ -235,6 +235,10 @@
 
   term.onData((d) => send({ t: 'input', d }));
 
+  // 블록 선택 모드 — 켜져 있는 동안 터치/마우스 드래그는 스크롤·앱 전달 대신
+  // 범위 선택에 쓰인다 (아래 "블록 선택 모드" 블록 참고)
+  let selectMode = false;
+
   // ── 터치 스크롤 브리지 ───────────────────────────────────────────────────
   // Claude Code 같은 TUI는 대체 화면(alt screen)에서 마우스 트래킹으로 자체
   // 스크롤을 처리하므로, 터치 스와이프가 (비어 있는) xterm 스크롤백만 긁고
@@ -254,13 +258,14 @@
 
     termEl.addEventListener('touchstart', (e) => {
       panY = null;
+      if (selectMode) return; // 블록 선택 모드: 팬 → 휠 변환 중지
       if (e.touches.length !== 1) return;
       if (!wheelBridge()) return; // 스크롤백이 있는 평범한 쉘은 네이티브 스크롤 유지
       panY = e.touches[0].clientY;
       panLine = Math.max(8, termEl.clientHeight / (term.rows || 24));
     }, { passive: true });
     termEl.addEventListener('touchmove', (e) => {
-      if (panY == null) return;
+      if (panY == null || selectMode) return;
       if (!wheelBridge()) { panY = null; return; }
       e.preventDefault(); // 페이지 스크롤/바운스 방지
       const t = e.touches[0];
@@ -281,6 +286,89 @@
     }, { passive: false });
     termEl.addEventListener('touchend', () => { panY = null; }, { passive: true });
     termEl.addEventListener('touchcancel', () => { panY = null; }, { passive: true });
+  }
+
+  // ── 블록 선택 모드 (원하는 범위 드래그 → 복사) ──────────────────────────
+  // 터치에선 드래그가 스크롤에 쓰이고, 마우스 트래킹을 켠 TUI(claude)에선
+  // 마우스 드래그마저 앱으로 넘어가 텍스트 선택이 불가능하다. 🔲 모드를 켜면
+  // 포인터 이벤트를 캡처 단계에서 가로채(xterm 자체 선택·마우스 리포트·스크롤
+  // 브리지 모두 차단) 좌표를 버퍼 셀로 환산해 term.select()로 직접 선택한다.
+  // 선택이 만들어지면 기존 자동 복사(onSelectionChange)가 이어받고 모드는
+  // 저절로 꺼진다. 탭(드래그 없음)은 선택만 지우고 모드를 유지한다.
+  {
+    const termEl = $('term');
+    const selBtn = $('selBtn');
+    let anchor = null;   // 드래그 시작점 — 버퍼 전체 기준 선형 셀 위치(row*cols+col)
+    let last = null;
+    let dragged = false;
+
+    function setSelectMode(on) {
+      selectMode = on;
+      selBtn.classList.toggle('toggled', on);
+      termEl.classList.toggle('selecting', on);
+      anchor = last = null;
+      if (on) toast('블록 선택: 복사할 범위를 드래그하세요');
+    }
+    selBtn.addEventListener('click', () => setSelectMode(!selectMode));
+
+    // 화면 좌표 → 버퍼 셀의 선형 위치. 스크롤백 포함 절대 행 기준이라
+    // 드래그 도중 새 출력에 밀려도 처음 잡은 글자를 그대로 가리킨다.
+    function cellAt(x, y) {
+      const screen = term.element && term.element.querySelector('.xterm-screen');
+      if (!screen) return null;
+      const r = screen.getBoundingClientRect();
+      if (!r.width || !r.height) return null;
+      const col = Math.max(0, Math.min(term.cols - 1, Math.floor((x - r.left) * term.cols / r.width)));
+      const vrow = Math.max(0, Math.min(term.rows - 1, Math.floor((y - r.top) * term.rows / r.height)));
+      const buf = term.buffer.active;
+      const row = Math.max(0, Math.min(buf.length - 1, buf.viewportY + vrow));
+      return row * term.cols + col;
+    }
+
+    termEl.addEventListener('pointerdown', (e) => {
+      if (!selectMode || !e.isPrimary) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragged = false;
+      last = null;
+      anchor = cellAt(e.clientX, e.clientY);
+      try { termEl.setPointerCapture(e.pointerId); } catch {}
+      term.clearSelection();
+    }, true);
+
+    termEl.addEventListener('pointermove', (e) => {
+      if (!selectMode) return;
+      e.stopPropagation();
+      if (anchor == null || !e.isPrimary) return;
+      e.preventDefault();
+      const cur = cellAt(e.clientX, e.clientY);
+      if (cur == null || cur === last) return;
+      last = cur;
+      if (cur !== anchor) dragged = true;
+      const a = Math.min(anchor, cur), b = Math.max(anchor, cur);
+      term.select(a % term.cols, Math.floor(a / term.cols), b - a + 1);
+    }, true);
+
+    termEl.addEventListener('pointerup', (e) => {
+      if (!selectMode) return;
+      e.stopPropagation();
+      anchor = null;
+      // 실제 선택이 만들어졌으면 임무 완료 — 모드 자동 종료
+      // (복사·토스트는 onSelectionChange 자동 복사가 이어서 처리)
+      if (dragged && term.hasSelection()) setSelectMode(false);
+    }, true);
+    termEl.addEventListener('pointercancel', () => { anchor = null; }, true);
+
+    // 선택 모드 동안엔 이 제스처가 xterm 내부(포커스/소프트 키보드·자체 선택·
+    // 마우스 리포트·뷰포트 스크롤)나 페이지 기본 동작으로 새지 않게 차단
+    for (const type of ['mousedown', 'mousemove', 'mouseup', 'click', 'dblclick',
+                        'touchstart', 'touchmove', 'touchend', 'contextmenu']) {
+      termEl.addEventListener(type, (e) => {
+        if (!selectMode) return;
+        e.stopPropagation();
+        if (e.cancelable) e.preventDefault();
+      }, { capture: true, passive: false });
+    }
   }
 
   // ── 입력창 (IME 안전) ────────────────────────────────────────────────────
