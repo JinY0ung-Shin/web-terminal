@@ -133,18 +133,24 @@
     }
   }
 
+  // attach에 현재 터미널 크기를 실어 보낸다 — 서버가 화면 스냅샷을 그리기 "전에"
+  // pty/서버측 화면 크기를 맞춰 두어야, 옛 크기로 그린 화면이 왔다가 리사이즈로
+  // 다시 그려지는 낭비가 없다
+  function sendAttach(id) {
+    fitNow();
+    send({ t: 'attach', id, cols: term.cols, rows: term.rows });
+  }
+
   function attach(id) {
     activeId = id;
     localStorage.setItem('ccw_active', id);
     renderSidebar();
     updateTitle();
     exitbar.classList.add('hidden');
-    send({ t: 'attach', id });
+    sendAttach(id);
     if (narrow()) openDrawer(false);
     sendResize();
-    // 서버가 attach 시 리페인트용으로 pty 크기를 흔드는 것과 경합할 수 있어
-    // 잠시 후 실제 크기를 한 번 더 밀어넣는다
-    setTimeout(sendResize, 350);
+    setTimeout(sendResize, 350); // 레이아웃이 늦게 안정되는 경우(드로어·키보드) 안전망
   }
 
   $('addWs').addEventListener('click', newShell);
@@ -160,9 +166,9 @@
       clearInterval(pingTimer);
       pingTimer = setInterval(() => send({ t: 'ping' }), 30000);
       if (activeId) {
-        send({ t: 'attach', id: activeId });
+        sendAttach(activeId);
         sendResize();
-        setTimeout(sendResize, 350); // attach 직후 nudge와의 경합 대비 재전송
+        setTimeout(sendResize, 350);
       }
     };
 
@@ -250,9 +256,8 @@
     let panY = null, panLine = 16;
 
     // 휠을 앱으로 넘겨야 하는 상태인지. alt 버퍼면 당연히 그렇고, 일반 버퍼라도 앱이
-    // 마우스 트래킹을 켜 뒀으면 휠은 앱 몫이다. 버퍼 타입만 보면, 리플레이에서
-    // ?1049h가 잘려 alt로 못 돌아간 세션(server.js STICKY_MODES 주석 참고)에서
-    // 브리지가 통째로 꺼져 스크롤이 먹통이 된다 — 트래킹 조건이 그걸 건져낸다.
+    // 마우스 트래킹을 켜 뒀으면 휠은 앱 몫이다 (less/htop처럼 alt 없이 트래킹만
+    // 켜는 TUI도 있다).
     const wheelBridge = () =>
       term.buffer.active.type === 'alternate' || term.modes.mouseTrackingMode !== 'none';
 
@@ -686,7 +691,7 @@
   });
   setInterval(() => {
     refreshSessions();
-    // 크기 자가 복구: 리사이즈 이벤트를 놓쳤거나 서버 쪽에서 덮어쓴 경우
+    // 크기 자가 복구: 리사이즈 이벤트를 놓친 경우
     // 실제 크기와 마지막 전송값이 다르면 다시 보낸다
     fitNow();
     if (term.cols !== sentSize.cols || term.rows !== sentSize.rows) sendResize();

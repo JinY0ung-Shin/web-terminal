@@ -10,6 +10,8 @@ const crypto = require('crypto');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 const pty = require('node-pty');
+const { Terminal: HeadlessTerminal } = require('@xterm/headless');
+const { SerializeAddon } = require('@xterm/addon-serialize');
 
 // ---------------------------------------------------------------------------
 // 설정 (환경변수)
@@ -19,7 +21,8 @@ const PORT = parseInt(process.env.PORT || '38080', 10);
 const HOST = process.env.HOST || '127.0.0.1'; // 기본: localhost 전용 (LAN 노출은 HOST=0.0.0.0)
 const CLAUDE_CMD = process.env.CLAUDE_CMD || 'claude';
 const CLAUDE_ARGS = (process.env.CLAUDE_ARGS || '').split(' ').filter(Boolean);
-const BUFFER_MAX = 400 * 1024;
+// 재접속 복원용 서버측 headless 터미널이 유지하는 스크롤백 줄 수
+const SCROLLBACK = 4000;
 
 const AUTH_FILE = path.join(APP_DIR, '.auth.json');        // 관리자 비밀번호 해시
 const SESS_FILE = path.join(APP_DIR, '.sessions.json');    // 로그인 세션 (쿠키)
@@ -275,7 +278,7 @@ app.use(express.static(path.join(APP_DIR, 'public')));
 // ---------------------------------------------------------------------------
 // 워크스페이스 (작업 폴더별 독립 claude 세션)
 // ---------------------------------------------------------------------------
-const workspaces = new Map(); // id -> {id, dir, pty, buffer, alive, everStarted, cols, rows}
+const workspaces = new Map(); // id -> {id, dir, kind, pty, hterm, ser, alive, everStarted, cols, rows}
 
 function expandHome(p) {
   return String(p || '').replace(/^~(?=$|\/)/, os.homedir());
@@ -293,7 +296,7 @@ function addWorkspace(dir, kind) {
     id: crypto.randomBytes(5).toString('hex'),
     dir,
     kind: kind === 'shell' ? 'shell' : 'claude',
-    pty: null, buffer: '', modes: {}, alive: false, everStarted: false,
+    pty: null, hterm: null, ser: null, encModes: {}, alive: false, everStarted: false,
     cols: 100, rows: 30,
   };
   workspaces.set(w.id, w);
@@ -314,7 +317,7 @@ function addWorkspace(dir, kind) {
       workspaces.set(s.id, {
         id: s.id, dir,
         kind: s.kind === 'shell' ? 'shell' : 'claude',
-        pty: null, buffer: '', modes: {}, alive: false, everStarted: false,
+        pty: null, hterm: null, ser: null, encModes: {}, alive: false, everStarted: false,
         cols: 100, rows: 30,
       });
     }
@@ -337,10 +340,31 @@ function wsInfo(w) {
   return { id: w.id, dir: w.dir, cwd, kind: w.kind, name: path.basename(cwd) || cwd, alive: w.alive };
 }
 
+// 서버측 화면 상태 — pty 출력을 headless xterm에 계속 먹여 두면, attach 때 원시
+// 출력 히스토리(예전엔 최대 400KB)를 통째로 리플레이하는 대신 "지금 화면 + 스크롤백"만
+// 직렬화해 보낼 수 있다 (VS Code 터미널 재접속과 같은 구조). alt screen TUI(claude)는
+// 화면 한 장 분량(수 KB)이면 끝이라 태블릿에서도 탭 전환이 즉시 끝난다. 리페인트용으로
+// pty 크기를 흔들던 nudgeRepaint도 필요 없어졌다 — 스냅샷이 곧 정확한 현재 화면이므로.
+function ensureTerm(w) {
+  if (!w.hterm) {
+    w.hterm = new HeadlessTerminal({
+      cols: w.cols, rows: w.rows, scrollback: SCROLLBACK, allowProposedApi: true,
+    });
+    w.ser = new SerializeAddon();
+    w.hterm.loadAddon(w.ser);
+  } else if (w.hterm.cols !== w.cols || w.hterm.rows !== w.rows) {
+    try { w.hterm.resize(w.cols, w.rows); } catch {}
+  }
+  return w.hterm;
+}
+
 function startPty(w) {
   if (w.alive) return;
-  w.buffer = '';
   w.everStarted = true;
+  ensureTerm(w);
+  try { w.hterm.reset(); } catch {} // 새 프로세스는 깨끗한 화면·모드에서 시작
+  w.encModes = {};
+  w.modeTail = '';
   const isShell = w.kind === 'shell';
   const cmd = isShell ? (process.env.SHELL || '/bin/bash') : CLAUDE_CMD;
   const args = isShell ? ['-l'] : CLAUDE_ARGS;
@@ -352,11 +376,9 @@ function startPty(w) {
   });
   w.pty = p;
   w.alive = true;
-  w.modes = {};  // 새 프로세스는 모든 DEC 사설 모드가 꺼진 상태에서 시작
-  w.modeTail = '';
   p.onData((d) => {
-    trackModes(w, d);
-    w.buffer = (w.buffer + d).slice(-BUFFER_MAX);
+    trackEncodingModes(w, d);
+    w.hterm.write(d);
     broadcastTo(w.id, { t: 'data', d });
   });
   p.onExit(({ exitCode }) => {
@@ -372,36 +394,32 @@ function writePty(w, d) {
   if (w && w.alive && w.pty) w.pty.write(d);
 }
 
-function nudgeRepaint(w) {
-  if (!w || !w.alive || !w.pty) return;
-  try {
-    w.pty.resize(w.cols, w.rows + 1);
-    // 되돌릴 때는 그 시점의 w.cols/w.rows를 다시 읽는다 — 캡처해두면 그 사이
-    // 도착한 클라이언트 resize를 옛 크기로 덮어써서 TUI가 화면 일부만 쓰게 됨
-    setTimeout(() => { try { if (w.alive && w.pty) w.pty.resize(w.cols, w.rows); } catch {} }, 60);
-  } catch {}
+// 클라이언트가 알려온 크기를 pty와 headless 화면에 함께 반영
+function applySize(w, cols, rows) {
+  const c = Math.max(20, Math.min(500, cols | 0));
+  const r = Math.max(5, Math.min(300, rows | 0));
+  if (!c || !r) return;
+  w.cols = c; w.rows = r;
+  if (w.hterm) { try { w.hterm.resize(c, r); } catch {} }
+  if (w.alive && w.pty) { try { w.pty.resize(c, r); } catch {} }
 }
 
-// 재접속 리플레이로 되살려야 하는 "끈적한" DEC 사설 모드.
-// 한 번 켜면 계속 유효한데 선언은 대개 앱 시작 시 한 번뿐이라, 출력이 BUFFER_MAX를
-// 넘겨 버퍼 앞부분이 잘려 나가면 리플레이에서 영영 사라진다. 특히 ?1049(alt 스크린)는
-// SIGWINCH에도 재선언되지 않아 복구 수단이 아예 없다 — claude가 리사이즈마다 다시
-// 켜 주는 마우스 트래킹(?1000/1002/1003/1006)과 달리. 그래서 여기서 상태를 들고 있다가
-// attach 때 버퍼 앞에 다시 붙여 준다. (순서 유지: ?1049h가 먼저 나가야 뒤따르는
-// 버퍼가 alt 화면에 그려진다)
-const STICKY_MODES = ['1049', '1000', '1002', '1003', '1006', '2004'];
+// attach 스냅샷은 serialize 애드온이 만든다 — 화면 내용은 물론 alt screen(?1049),
+// 마우스 트래킹(?1000/1002/1003), bracketed paste(?2004) 같은 DEC 모드까지 파서의
+// 현재 상태에서 그대로 재선언해 준다. 단 마우스 리포트 "인코딩"(?1005/1006/1015)은
+// IModes에 없어 직렬화되지 않는다 — claude가 쓰는 SGR(?1006)이 빠지면 재접속 후
+// 좌표 223을 넘는 순간 리포트가 깨지므로, 이것만 pty 출력에서 직접 추적해 스냅샷
+// 뒤에 덧붙인다.
+const ENC_MODES = ['1005', '1006', '1015'];
 
-// pty 출력에서 위 모드들의 on/off(ESC[?<n>h / l)를 추적한다.
-// ?2004(bracketed paste)는 붙여넣기를 감쌀지 판단하는 데도 쓴다 — 모드를 켜지 않은
-// 프로그램(cat, read, 일부 REPL)에 ESC[200~ 를 보내면 글자로 그대로 박히므로.
-function trackModes(w, d) {
+function trackEncodingModes(w, d) {
   const s = (w.modeTail || '') + d;
   const re = /\x1b\[\?([\d;]+)([hl])/g;
   let m;
   while ((m = re.exec(s))) {
     const on = m[2] === 'h';
     for (const code of m[1].split(';')) {
-      if (STICKY_MODES.includes(code)) w.modes[code] = on;
+      if (ENC_MODES.includes(code)) w.encModes[code] = on;
     }
   }
   // 청크 경계에서 잘린 시퀀스만 다음 청크에 이어붙인다 (완성된 건 다시 세지 않음)
@@ -410,18 +428,17 @@ function trackModes(w, d) {
   w.modeTail = i >= 0 && /^\x1b\[?[\d;?]*$/.test(tail.slice(i)) ? tail.slice(i) : '';
 }
 
-// attach 리플레이 앞에 붙일 모드 재선언 시퀀스. 클라이언트는 직전에 term.reset()으로
-// 모든 모드가 기본값(꺼짐)이 되므로, 켜져 있는 것만 다시 켜면 된다.
-function modePrelude(w) {
+function encodingPrelude(w) {
   let out = '';
-  for (const code of STICKY_MODES) if (w.modes && w.modes[code]) out += `\x1b[?${code}h`;
+  for (const code of ENC_MODES) if (w.encModes && w.encModes[code]) out += `\x1b[?${code}h`;
   return out;
 }
 
 // 텍스트를 pty에 주입 — 상대가 bracketed paste를 지원하면 감싸고, 아니면 생짜로.
-// 생짜일 때 줄바꿈은 터미널이 Enter로 보내는 CR로 바꾼다.
+// 생짜일 때 줄바꿈은 터미널이 Enter로 보내는 CR로 바꾼다. (모드를 켜지 않은
+// 프로그램(cat, read, 일부 REPL)에 ESC[200~ 를 보내면 글자로 그대로 박힌다)
 function pasteText(w, text) {
-  if (w.modes && w.modes['2004']) writePty(w, '\x1b[200~' + text + '\x1b[201~');
+  if (w.hterm && w.hterm.modes.bracketedPasteMode) writePty(w, '\x1b[200~' + text + '\x1b[201~');
   else writePty(w, text.replace(/\r\n|\n/g, '\r'));
 }
 
@@ -446,6 +463,7 @@ app.delete('/api/sessions/:id', (req, res) => {
   const w = workspaces.get(req.params.id);
   if (!w) return res.status(404).json({ error: '없는 세션입니다.' });
   try { if (w.pty) w.pty.kill(); } catch {}
+  try { if (w.hterm) w.hterm.dispose(); } catch {}
   workspaces.delete(w.id);
   persistWorkspaces();
   broadcastAll({ t: 'sessions_changed' });
@@ -511,13 +529,50 @@ server.on('upgrade', (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
 
+// 스냅샷 직렬화가 끝나기 전에 도착한 메시지는 소켓별 큐에 모았다가 스냅샷 뒤에
+// 흘려보낸다 (sendSnapshot 주석 참고 — 이 순서가 지켜져야 유실·중복이 없다)
+function deliver(c, s) {
+  if (c.readyState !== 1) return;
+  if (c.pendingFrames) { c.pendingFrames.push(s); return; }
+  c.send(s);
+}
 function broadcastTo(wsId, obj) {
   const s = JSON.stringify(obj);
-  for (const c of wss.clients) if (c.readyState === 1 && c.wsId === wsId) c.send(s);
+  for (const c of wss.clients) if (c.wsId === wsId) deliver(c, s);
 }
 function broadcastAll(obj) {
   const s = JSON.stringify(obj);
-  for (const c of wss.clients) if (c.readyState === 1) c.send(s);
+  for (const c of wss.clients) deliver(c, s);
+}
+
+// attach 응답: 원시 히스토리 리플레이 대신 headless 터미널의 현재 상태를 직렬화해
+// 보낸다. headless 파서의 쓰기 큐는 비동기라, 빈 write의 콜백을 "여기까지 전부
+// 파싱됨" flush 지점으로 삼는다 — 콜백 시점에 스냅샷을 뜨면 그 앞의 출력은 모두
+// 스냅샷에 담겨 있고, 그 뒤의 출력은 pendingFrames 큐에만 쌓여 있으므로 이어서
+// 보내면 경계에서 한 바이트도 새거나 겹치지 않는다.
+function sendSnapshot(ws, w) {
+  if (!w.hterm || !w.ser) return;
+  const seq = ws.snapSeq = (ws.snapSeq || 0) + 1;
+  ws.pendingFrames = [];
+  const finish = (snap) => {
+    // 그 사이 다른 탭으로 attach했으면(seq 불일치) 이 스냅샷은 버린다
+    if (ws.snapSeq !== seq || !ws.pendingFrames) return;
+    const queued = ws.pendingFrames;
+    ws.pendingFrames = null;
+    if (ws.readyState !== 1) return;
+    if (snap) ws.send(JSON.stringify({ t: 'data', d: snap }));
+    if (!w.alive && w.everStarted) ws.send(JSON.stringify({ t: 'exit', code: null }));
+    for (const s of queued) ws.send(s);
+  };
+  try {
+    w.hterm.write('', () => {
+      let snap = '';
+      try { snap = w.ser.serialize(); } catch {}
+      finish(snap + encodingPrelude(w));
+    });
+  } catch { finish(''); }
+  // 안전망: 파서가 큰 백로그를 소화 중이어도 라이브 스트림이 오래 잠기지 않게
+  setTimeout(() => finish(''), 1500);
 }
 
 // 쉘에서 cd 하면 사이드바 탭 이름이 바로 바뀌도록 cwd 변화를 감시 (3초 간격 푸시).
@@ -554,13 +609,13 @@ wss.on('connection', (ws) => {
       const w = workspaces.get(String(m.id || ''));
       if (!w) { ws.send(JSON.stringify({ t: 'attach_error', error: '없는 세션입니다.' })); return; }
       ws.wsId = w.id;
+      // 스냅샷을 그리기 전에 클라이언트 크기부터 반영 — 옛 크기로 그린 화면을
+      // 보냈다가 곧바로 리사이즈 리페인트로 덮는 낭비를 없앤다. 첫 attach면
+      // pty 자체가 처음부터 이 크기로 뜬다.
+      if (m.cols && m.rows) applySize(w, m.cols, m.rows);
       if (!w.everStarted) startPty(w);
       ws.send(JSON.stringify({ t: 'hello', id: w.id, dir: w.dir, cwd: liveCwd(w), kind: w.kind, alive: w.alive }));
-      // 켜져 있던 모드를 먼저 복원한 뒤 화면을 리플레이한다 (modePrelude 주석 참고)
-      const replay = modePrelude(w) + w.buffer;
-      if (replay) ws.send(JSON.stringify({ t: 'data', d: replay }));
-      if (!w.alive && w.everStarted) ws.send(JSON.stringify({ t: 'exit', code: null }));
-      nudgeRepaint(w);
+      sendSnapshot(ws, w);
       return;
     }
     if (m.t === 'ping') { ws.send('{"t":"pong"}'); return; }
@@ -592,15 +647,9 @@ wss.on('connection', (ws) => {
         if (seq) writePty(w, seq);
         break;
       }
-      case 'resize': {
-        const c = Math.max(20, Math.min(500, m.cols | 0));
-        const r = Math.max(5, Math.min(300, m.rows | 0));
-        if (c && r) {
-          w.cols = c; w.rows = r;
-          if (w.alive && w.pty) { try { w.pty.resize(c, r); } catch {} }
-        }
+      case 'resize':
+        applySize(w, m.cols, m.rows);
         break;
-      }
       case 'restart':
         if (!w.alive) {
           startPty(w);
