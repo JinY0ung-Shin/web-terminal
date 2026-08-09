@@ -107,7 +107,10 @@
 
       const d = document.createElement('span');
       d.className = 'sb-dot' + (s.alive ? ' on' : '');
-      const name = document.createElement('span');
+
+      const body = document.createElement('div');
+      body.className = 'sb-body';
+      const name = document.createElement('div');
       name.className = 'sb-name';
       name.textContent = s.name;
       if (s.kind === 'shell') {
@@ -116,8 +119,35 @@
         k.textContent = '$';
         name.prepend(k);
       }
+      // 현재 폴더는 이름 아래 줄에. 좁은 사이드바에서 잘릴 땐 앞쪽(…/)이 잘리도록
+      // CSS에서 direction:rtl을 쓰는데, 그러면 맨 앞 '~/'가 오른쪽 끝으로 튀어간다.
+      // 앞에 LRM(왼쪽→오른쪽 표시)을 하나 붙여 경로 전체를 한 덩어리 LTR로 묶어 둔다.
+      const cwd = document.createElement('div');
+      cwd.className = 'sb-path';
+      cwd.textContent = '\u200e' + (s.short || s.cwd || s.dir || '');
+      body.append(name, cwd);
+
+      const ren = document.createElement('button');
+      ren.className = 'sb-act';
+      ren.textContent = '✎';
+      ren.title = '탭 이름 바꾸기';
+      ren.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const next = prompt(`탭 이름 (비우면 폴더 이름으로)\n${s.short || s.cwd || s.dir}`, s.label || '');
+        if (next === null) return;
+        try {
+          const r = await fetch('/api/sessions/' + s.id, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ label: next }),
+          });
+          if (!r.ok) { toast('이름 변경 실패'); return; }
+        } catch { toast('이름 변경 실패 (네트워크)'); return; }
+        refreshSessions();
+      });
+
       const del = document.createElement('button');
-      del.className = 'sb-del';
+      del.className = 'sb-act sb-del';
       del.textContent = '✕';
       del.title = '목록에서 제거 (세션 종료)';
       del.addEventListener('click', async (e) => {
@@ -127,7 +157,7 @@
         refreshSessions();
       });
 
-      item.append(d, name, del);
+      item.append(d, body, ren, del);
       item.addEventListener('click', () => attach(s.id));
       sblist.appendChild(item);
     }
@@ -179,7 +209,8 @@
         case 'hello': {
           term.reset();
           exitbar.classList.add('hidden');
-          const base = (m.cwd || m.dir || '').split('/').filter(Boolean).pop() || 'claude';
+          // 이름은 서버가 정해서 준다 (사용자가 붙인 이름 > 현재 폴더 이름)
+          const base = m.name || (m.cwd || m.dir || '').split('/').filter(Boolean).pop() || 'claude';
           const nm = (m.kind === 'shell' ? '$ ' : '') + base;
           $('title').textContent = nm;
           document.title = `${nm} — 웹 터미널`;

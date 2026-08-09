@@ -56,7 +56,7 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 11px 10px 11px 14px;
+  padding: 8px 8px 8px 14px;
   cursor: pointer;
   font-size: 14px;
   border-left: 3px solid transparent;
@@ -76,8 +76,28 @@ html, body {
 }
 .sb-dot.on { background: #3fb950; }
 
-.sb-name {
+.sb-body {
   flex: 1 1 auto;
+  min-width: 0; /* 자식의 말줄임이 동작하려면 flex 아이템의 최소폭을 풀어야 함 */
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sb-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 현재 폴더 — 길면 앞쪽을 자르고 뒤(실제 작업 폴더)를 남긴다.
+   direction:rtl은 말줄임 위치만 앞으로 옮기는 용도이고, 경로 자체는
+   app.js에서 앞에 붙인 LRM 덕분에 정상적인 왼→오 순서로 표시된다. */
+.sb-path {
+  direction: rtl;
+  text-align: left;
+  font-size: 11px;
+  color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -90,18 +110,19 @@ html, body {
   margin-right: 5px;
 }
 
-.sb-del {
+.sb-act {
   flex: 0 0 auto;
   background: transparent;
   border: 0;
   color: var(--muted);
   font-size: 12px;
-  padding: 4px 6px;
+  padding: 6px;
   border-radius: 5px;
   cursor: pointer;
   opacity: 0.6;
 }
-.sb-del:hover { background: #30363d; color: #f85149; opacity: 1; }
+.sb-act:hover { background: #30363d; color: var(--fg); opacity: 1; }
+.sb-del:hover { color: #f85149; }
 
 #addWs {
   flex: 0 0 auto;

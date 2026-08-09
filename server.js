@@ -284,17 +284,30 @@ function expandHome(p) {
   return String(p || '').replace(/^~(?=$|\/)/, os.homedir());
 }
 
+// 사이드바에 경로를 좁은 폭으로 보여주므로 홈은 ~ 로 줄여서 내려준다
+function shortenHome(p) {
+  const home = os.homedir();
+  return p === home || p.startsWith(home + '/') ? '~' + p.slice(home.length) : p;
+}
+
+// 사용자가 붙인 탭 이름 — 제어문자를 걸러 사이드바/제목이 깨지지 않게 한다.
+// 빈 문자열은 "이름 없음"이고, 그때는 다시 폴더 이름을 따라간다.
+function cleanLabel(v) {
+  return String(v || '').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 40);
+}
+
 // 저장하는 dir은 "마지막으로 작업하던 폴더" — 만든 시점의 폴더가 아니라 현재 cwd다.
 // 서버를 재시작하면 pty는 어차피 새로 뜨는데, 그때 원래 폴더로 되돌아가 다시 cd 하게
 // 만들지 않으려는 것. (cwd 변화 감시 setInterval에서도 이 함수를 부른다)
 function persistWorkspaces() {
-  writeJson(WS_FILE, [...workspaces.values()].map((w) => ({ id: w.id, dir: liveCwd(w), kind: w.kind })));
+  writeJson(WS_FILE, [...workspaces.values()].map((w) => ({ id: w.id, dir: liveCwd(w), kind: w.kind, label: w.label || '' })));
 }
 
 function addWorkspace(dir, kind) {
   const w = {
     id: crypto.randomBytes(5).toString('hex'),
     dir,
+    label: '',
     kind: kind === 'shell' ? 'shell' : 'claude',
     pty: null, hterm: null, ser: null, encModes: {}, alive: false, everStarted: false,
     cols: 100, rows: 30,
@@ -316,6 +329,7 @@ function addWorkspace(dir, kind) {
       if (s.dir && dir !== s.dir) console.log(`[복원] ${s.dir} 없음 → ${dir} 에서 시작`);
       workspaces.set(s.id, {
         id: s.id, dir,
+        label: cleanLabel(s.label),
         kind: s.kind === 'shell' ? 'shell' : 'claude',
         pty: null, hterm: null, ser: null, encModes: {}, alive: false, everStarted: false,
         cols: 100, rows: 30,
@@ -335,9 +349,14 @@ function liveCwd(w) {
   return w.dir;
 }
 
+// name = 화면에 쓸 이름. 사용자가 붙인 이름이 있으면 그것, 없으면 예전처럼 현재 폴더 이름
+// (이름을 붙여도 아래 줄에 cwd가 따로 나오므로 어느 폴더인지는 계속 보인다)
 function wsInfo(w) {
   const cwd = liveCwd(w);
-  return { id: w.id, dir: w.dir, cwd, kind: w.kind, name: path.basename(cwd) || cwd, alive: w.alive };
+  return {
+    id: w.id, dir: w.dir, cwd, short: shortenHome(cwd), kind: w.kind,
+    label: w.label || '', name: w.label || path.basename(cwd) || cwd, alive: w.alive,
+  };
 }
 
 // 서버측 화면 상태 — pty 출력을 headless xterm에 계속 먹여 두면, attach 때 원시
@@ -455,6 +474,16 @@ app.post('/api/sessions', (req, res) => {
   try { st = fs.statSync(dir); } catch { return res.status(400).json({ error: '폴더가 존재하지 않습니다: ' + dir }); }
   if (!st.isDirectory()) return res.status(400).json({ error: '폴더가 아닙니다: ' + dir });
   const w = addWorkspace(dir, kind); // 항상 새 탭 (같은 폴더 여러 개 허용)
+  broadcastAll({ t: 'sessions_changed' });
+  res.json(wsInfo(w));
+});
+
+// 탭 이름 바꾸기 — 빈 문자열이면 이름을 지워 다시 폴더 이름을 따라가게 한다
+app.patch('/api/sessions/:id', (req, res) => {
+  const w = workspaces.get(req.params.id);
+  if (!w) return res.status(404).json({ error: '없는 세션입니다.' });
+  w.label = cleanLabel(req.body && req.body.label);
+  persistWorkspaces();
   broadcastAll({ t: 'sessions_changed' });
   res.json(wsInfo(w));
 });
@@ -614,7 +643,7 @@ wss.on('connection', (ws) => {
       // pty 자체가 처음부터 이 크기로 뜬다.
       if (m.cols && m.rows) applySize(w, m.cols, m.rows);
       if (!w.everStarted) startPty(w);
-      ws.send(JSON.stringify({ t: 'hello', id: w.id, dir: w.dir, cwd: liveCwd(w), kind: w.kind, alive: w.alive }));
+      ws.send(JSON.stringify({ t: 'hello', ...wsInfo(w) }));
       sendSnapshot(ws, w);
       return;
     }
