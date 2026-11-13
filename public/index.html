@@ -20,6 +20,20 @@
   <aside id="sidebar">
     <div class="sb-head">터미널 탭</div>
     <div id="sblist"></div>
+    <section id="cswap" aria-labelledby="cswapTitle">
+      <div class="cswap-head">
+        <h2 id="cswapTitle">
+          <button id="cswapToggle" type="button" aria-expanded="true" aria-controls="cswapStatus cswapList" title="계정 목록 접기">
+            <span class="cswap-toggle-icon" aria-hidden="true">⌄</span>
+            <span class="cswap-toggle-label">cswap 계정</span>
+            <span id="cswapCurrent" hidden></span>
+          </button>
+        </h2>
+        <button id="cswapRefresh" type="button" aria-label="계정 목록 새로고침" title="계정 목록 새로고침">↻</button>
+      </div>
+      <p id="cswapStatus" role="status">계정 불러오는 중…</p>
+      <div id="cswapList" aria-label="cswap 계정 목록"></div>
+    </section>
     <button id="addWs">＋ 새 쉘</button>
   </aside>
   <div id="scrim" class="hidden"></div>

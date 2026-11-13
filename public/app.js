@@ -56,6 +56,260 @@
   $('menuBtn').addEventListener('click', () => openDrawer(!sidebar.classList.contains('open')));
   scrim.addEventListener('click', () => openDrawer(false));
 
+  // ── cswap 계정·사용량 (탭을 바꿔도 하단에 유지) ────────────────────────
+  const cswapList = $('cswapList'), cswapStatus = $('cswapStatus');
+  const cswapRefresh = $('cswapRefresh');
+  const cswapSection = $('cswap'), cswapToggle = $('cswapToggle');
+  const cswapCurrent = $('cswapCurrent');
+  let cswapLoading = false;
+  let cswapSwitching = false;
+  let cswapRevision = 0;
+  const cswapExpanded = new Set();
+
+  function setCswapCollapsed(collapsed) {
+    cswapSection.classList.toggle('collapsed', collapsed);
+    cswapToggle.setAttribute('aria-expanded', String(!collapsed));
+    cswapToggle.title = collapsed ? '계정 목록 펼치기' : '계정 목록 접기';
+    cswapStatus.hidden = collapsed && !cswapStatus.classList.contains('error');
+    cswapRefresh.hidden = collapsed;
+  }
+  setCswapCollapsed(localStorage.getItem('ccw_cswap_collapsed') === '1');
+  cswapToggle.addEventListener('click', () => {
+    const collapsed = cswapToggle.getAttribute('aria-expanded') === 'true';
+    setCswapCollapsed(collapsed);
+    localStorage.setItem('ccw_cswap_collapsed', collapsed ? '1' : '0');
+  });
+
+  function setCswapBusy() {
+    cswapRefresh.disabled = cswapLoading || cswapSwitching;
+    cswapList.setAttribute('aria-busy', String(cswapSwitching));
+    for (const button of cswapList.querySelectorAll('.cswap-select')) button.disabled = cswapSwitching;
+  }
+
+  function setCswapStatus(message, detail = '', error = false) {
+    cswapStatus.classList.toggle('error', error);
+    cswapStatus.textContent = message;
+    cswapStatus.title = detail;
+    cswapStatus.hidden = cswapSection.classList.contains('collapsed') && !error;
+  }
+
+  function usageAge(timestamp) {
+    const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(timestamp)) / 60000));
+    if (!Number.isFinite(minutes)) return '';
+    if (minutes < 1) return '방금';
+    if (minutes < 60) return `${minutes}분 전`;
+    if (minutes < 1440) return `${Math.floor(minutes / 60)}시간 전`;
+    return `${Math.floor(minutes / 1440)}일 전`;
+  }
+
+  function resetCountdown(timestamp) {
+    const resetsAt = Date.parse(timestamp);
+    if (!Number.isFinite(resetsAt)) return '';
+    const remaining = resetsAt - Date.now();
+    if (remaining <= 0) return '시각 지남';
+    const minutes = Math.ceil(remaining / 60000);
+    if (minutes < 60) return `${minutes}분 후`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours}시간${minutes % 60 ? ` ${minutes % 60}분` : ''} 후`;
+    return `${Math.floor(hours / 24)}일${hours % 24 ? ` ${hours % 24}시간` : ''} 후`;
+  }
+
+  function updateCswapCountdowns() {
+    for (const countdown of cswapList.querySelectorAll('.cswap-countdown[data-resets-at]')) {
+      countdown.textContent = resetCountdown(countdown.dataset.resetsAt);
+    }
+  }
+
+  function renderCswap(data) {
+    const focusKey = cswapList.contains(document.activeElement) ? document.activeElement.dataset.focusKey : null;
+    const scrollTop = cswapList.scrollTop;
+    const current = data.accounts.find((account) => account.number === data.activeAccountNumber)
+      || data.accounts.find((account) => account.active);
+    const currentLabel = current ? `${current.number}. ${current.alias || current.email || '계정'}` : '';
+    cswapCurrent.hidden = !current;
+    cswapCurrent.textContent = current ? `● ${currentLabel}` : '';
+    cswapCurrent.title = current ? `현재 사용 중: ${currentLabel}${current.alias && current.email ? ` (${current.email})` : ''}` : '';
+    const rows = document.createDocumentFragment();
+    for (const account of data.accounts) {
+      const active = account === current;
+      const row = document.createElement('div');
+      row.className = 'cswap-account' + (active ? ' active' : '');
+      const select = document.createElement('button');
+      select.type = 'button';
+      select.className = 'cswap-select';
+      const accountKey = account.email || String(account.number);
+      select.dataset.focusKey = `select:${accountKey}`;
+      select.title = [account.email, active ? '현재 사용 중인 계정' : '클릭하여 이 계정으로 전환'].filter(Boolean).join(' · ');
+      select.setAttribute('aria-pressed', String(!!active));
+      if (active) select.setAttribute('aria-describedby', 'cswapCurrent');
+      select.addEventListener('click', () => { if (!active) switchCswap(account); });
+      const name = document.createElement('div');
+      name.className = 'cswap-name';
+      const label = document.createElement('span');
+      label.className = 'cswap-name-text';
+      label.textContent = `${account.number}. ${account.alias || account.email || '계정'}`;
+      name.append(label);
+      if (active) {
+        const badge = document.createElement('span');
+        badge.className = 'cswap-active';
+        badge.textContent = '● 사용 중';
+        name.append(badge);
+      }
+      select.append(name);
+      row.append(select);
+      const previous = !account.usage && !!account.lastGoodUsage;
+      const usage = account.usage || account.lastGoodUsage;
+      if (usage) {
+        const meters = document.createElement('div');
+        meters.className = 'cswap-usage';
+        const details = document.createElement('div');
+        details.id = `cswap-details-${account.number}`;
+        details.className = 'cswap-details';
+        details.hidden = !cswapExpanded.has(account.number);
+        const limits = [
+          ['5시간', usage.fiveHour], ['7일', usage.sevenDay],
+          ...(usage.scoped || []).map((limit) => [limit.name, limit]),
+        ];
+        for (const [title, limit] of limits) {
+          if (!limit || typeof limit.pct !== 'number') continue;
+          const limitEl = document.createElement('span');
+          limitEl.className = 'cswap-limit';
+          const meter = document.createElement('span');
+          meter.className = 'cswap-meter';
+          const value = document.createElement('span');
+          value.textContent = `${title} ${limit.pct}% 사용`;
+          value.className = limit.pct >= 100 ? 'full' : limit.pct >= 90 ? 'high' : '';
+          meter.append(value);
+          const countdownText = resetCountdown(limit.resetsAt);
+          const resetRow = document.createElement('div');
+          resetRow.className = 'cswap-reset-row';
+          const resetLabel = document.createElement('span');
+          resetLabel.textContent = `${title} 초기화`;
+          const reset = document.createElement(countdownText ? 'time' : 'span');
+          reset.className = 'cswap-reset';
+          if (countdownText) {
+            const date = new Date(limit.resetsAt);
+            const countdown = document.createElement('span');
+            countdown.className = 'cswap-countdown';
+            countdown.dataset.resetsAt = limit.resetsAt;
+            countdown.textContent = countdownText;
+            countdown.title = '초기화까지 남은 시간';
+            meter.append(countdown);
+            reset.dateTime = date.toISOString();
+            reset.textContent = date.toLocaleString('ko-KR', {
+              month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+            });
+            reset.title = date.toLocaleString('ko-KR', { timeZoneName: 'short' });
+          } else {
+            const unknown = document.createElement('span');
+            unknown.className = 'cswap-countdown';
+            unknown.textContent = '시간 미제공';
+            meter.append(unknown);
+            reset.textContent = '시간 미제공';
+          }
+          limitEl.append(meter);
+          meters.append(limitEl);
+          resetRow.append(resetLabel, reset);
+          details.append(resetRow);
+        }
+        select.append(meters);
+        if (details.childElementCount) {
+          const toggle = document.createElement('button');
+          toggle.type = 'button';
+          toggle.className = 'cswap-details-toggle';
+          toggle.dataset.focusKey = `details:${accountKey}`;
+          toggle.textContent = '⌄';
+          toggle.title = '초기화 시각 자세히 보기';
+          toggle.setAttribute('aria-label', `${account.alias || account.email || account.number} 초기화 시각 자세히 보기`);
+          toggle.setAttribute('aria-controls', details.id);
+          toggle.setAttribute('aria-expanded', String(!details.hidden));
+          toggle.addEventListener('click', () => {
+            details.hidden = !details.hidden;
+            toggle.setAttribute('aria-expanded', String(!details.hidden));
+            if (details.hidden) cswapExpanded.delete(account.number);
+            else cswapExpanded.add(account.number);
+          });
+          row.append(toggle, details);
+        }
+      }
+      if (previous || !usage) {
+        const note = document.createElement('div');
+        note.className = 'cswap-note';
+        note.textContent = previous
+          ? ['이전 기록', usageAge(account.lastGoodFetchedAt)].filter(Boolean).join(' · ')
+          : '사용량 조회 불가';
+        note.title = account.usageError || '';
+        select.append(note);
+      }
+      rows.append(row);
+    }
+    cswapList.replaceChildren(rows);
+    cswapList.scrollTop = scrollTop;
+    setCswapStatus(data.stale ? '갱신 실패 · 이전 목록 표시 중'
+      : data.accounts.length ? '30초마다 자동 갱신' : '등록된 계정이 없습니다', data.error || '', !!data.stale);
+    setCswapBusy();
+    if (focusKey) {
+      const replacement = [...cswapList.querySelectorAll('[data-focus-key]')]
+        .find((button) => button.dataset.focusKey === focusKey);
+      const target = replacement && !replacement.disabled && replacement.getClientRects().length
+        ? replacement : cswapToggle;
+      target.focus({ preventScroll: true });
+    }
+  }
+
+  async function refreshCswap() {
+    updateCswapCountdowns();
+    if (cswapLoading || cswapSwitching) return;
+    const revision = cswapRevision;
+    cswapLoading = true;
+    setCswapBusy();
+    try {
+      const response = await fetch('/api/cswap/accounts', { cache: 'no-store' });
+      if (response.status === 401) { location.reload(); return; }
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || '계정 목록 조회 실패');
+      if (revision !== cswapRevision) return;
+      renderCswap(data);
+    } catch (err) {
+      if (revision !== cswapRevision) return;
+      setCswapStatus(cswapList.childElementCount ? '갱신 실패 · 이전 목록 표시 중' : '계정 목록을 불러올 수 없습니다', err.message, true);
+    } finally {
+      cswapLoading = false;
+      setCswapBusy();
+    }
+  }
+
+  async function switchCswap(account) {
+    if (cswapSwitching) return;
+    cswapSwitching = true;
+    cswapRevision++;
+    setCswapBusy();
+    const label = account.alias || account.email || `${account.number}번 계정`;
+    setCswapStatus(`${label}(으)로 전환 중…`);
+    try {
+      const response = await fetch('/api/cswap/switch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ number: account.number }),
+      });
+      if (response.status === 401) { location.reload(); return; }
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || '계정 전환 실패');
+      renderCswap(data);
+      toast(`${label}(으)로 전환했습니다`);
+    } catch (err) {
+      setCswapStatus('계정 전환 실패 · 다시 시도해 주세요', err.message, true);
+      toast(err.message);
+    } finally {
+      cswapSwitching = false;
+      setCswapBusy();
+    }
+  }
+  cswapRefresh.addEventListener('click', refreshCswap);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') refreshCswap();
+  });
+
   let creatingShell = false;
 
   async function newShell() {
@@ -716,6 +970,8 @@
   setStatus('off', '연결 중…');
   applyComposer();
   fitNow();
+  refreshCswap();
+  setInterval(refreshCswap, 30000);
   refreshSessions().then(() => {
     if (!activeId && sessions.length) activeId = sessions[0].id;
     connect();

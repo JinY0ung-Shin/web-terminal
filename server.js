@@ -7,6 +7,8 @@ const path = require('path');
 const http = require('http');
 const zlib = require('zlib');
 const crypto = require('crypto');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 const pty = require('node-pty');
@@ -274,6 +276,84 @@ for (const [route, file] of Object.entries(vendor)) {
   app.get(route, (_req, res) => res.sendFile(file));
 }
 app.use(express.static(path.join(APP_DIR, 'public')));
+
+// 여러 브라우저의 조회를 공유한다. 30초 폴링보다 짧게 캐시해 매번 갱신한다.
+const execFileAsync = promisify(execFile);
+const localCswap = path.join(os.homedir(), '.local', 'bin', 'cswap');
+const CSWAP_CMD = process.env.CSWAP_CMD || (fs.existsSync(localCswap) ? localCswap : 'cswap');
+let cswapCache = null;
+let cswapPending = null;
+let cswapNextRefresh = 0;
+let cswapError = '';
+let cswapSwitching = false;
+
+async function cswapAccounts() {
+  if (Date.now() >= cswapNextRefresh && !cswapPending && (!cswapSwitching || !cswapCache)) {
+    cswapPending = (async () => {
+      try {
+        const { stdout } = await execFileAsync(CSWAP_CMD, ['list', '--json'], {
+          timeout: 15000, maxBuffer: 1024 * 1024,
+        });
+        const data = JSON.parse(stdout);
+        if (!Array.isArray(data.accounts)) throw new Error('invalid output');
+        cswapCache = { ...data, fetchedAt: new Date().toISOString() };
+        cswapError = '';
+      } catch (err) {
+        cswapError = err.code === 'ENOENT' ? 'cswap을 찾을 수 없습니다.' : 'cswap 계정 목록을 가져오지 못했습니다.';
+      } finally {
+        cswapNextRefresh = Date.now() + 25000;
+        cswapPending = null;
+      }
+    })();
+  }
+  if (cswapPending) await cswapPending;
+  return cswapCache ? { ...cswapCache, stale: !!cswapError, error: cswapError } : null;
+}
+
+app.get('/api/cswap/accounts', async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const data = await cswapAccounts();
+  if (!data) return res.status(503).json({ error: cswapError });
+  res.json(data);
+});
+
+app.post('/api/cswap/switch', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const number = req.body && req.body.number;
+  if (!Number.isSafeInteger(number) || number < 1) {
+    return res.status(400).json({ error: '올바른 계정 번호를 선택해 주세요.' });
+  }
+  if (cswapSwitching) return res.status(409).json({ error: '계정 전환 중입니다. 잠시 후 다시 시도해 주세요.' });
+  cswapSwitching = true;
+  try {
+    const accounts = await cswapAccounts();
+    if (!accounts) return res.status(503).json({ error: cswapError });
+    if (!accounts.accounts.some((account) => account.number === number)) {
+      return res.status(404).json({ error: '등록된 계정을 찾을 수 없습니다. 목록을 새로고침해 주세요.' });
+    }
+    const { stdout } = await execFileAsync(CSWAP_CMD, ['switch', String(number), '--json'], {
+      timeout: 30000, maxBuffer: 1024 * 1024,
+    });
+    const result = JSON.parse(stdout);
+    if (!result.to || result.to.number !== number) throw new Error('invalid switch result');
+    // 전환 결과를 즉시 반영하고 다음 조회에서 실제 목록을 다시 확인한다.
+    cswapCache = {
+      ...cswapCache,
+      activeAccountNumber: number,
+      accounts: cswapCache.accounts.map((account) => ({ ...account, active: account.number === number })),
+    };
+    cswapNextRefresh = 0;
+    res.json({ ...cswapCache, stale: !!cswapError, error: cswapError });
+  } catch (err) {
+    cswapNextRefresh = 0;
+    const error = err.code === 'ENOENT' ? 'cswap을 찾을 수 없습니다.'
+      : err.killed ? '계정 전환 시간이 초과되었습니다. 목록을 새로고침해 주세요.'
+      : '계정 전환에 실패했습니다. 서버에서 cswap 상태를 확인해 주세요.';
+    res.status(502).json({ error });
+  } finally {
+    cswapSwitching = false;
+  }
+});
 
 // ---------------------------------------------------------------------------
 // 워크스페이스 (작업 폴더별 독립 claude 세션)

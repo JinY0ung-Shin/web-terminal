@@ -17,6 +17,22 @@ A self-hosted web terminal for using your server's shell and **Claude Code** fro
 
 ## Run
 
+The sidebar shows `cswap list` accounts and usage above **+ New shell**, refreshing
+every 30 seconds. The active account is highlighted; unavailable usage is marked
+as a previous reading when one exists. Install `cswap` on the server; the app
+looks in `~/.local/bin` and then `PATH`, or uses `CSWAP_CMD` when set.
+Click an account to activate it with `cswap switch`; this changes the server's
+shared Claude account. The active badge updates after the switch succeeds.
+Each usage window labels its percentage as used and shows the time until reset
+on one compact line. Automatic refresh preserves keyboard focus and list scroll.
+Expand the chevron next to the account name to see exact reset dates and times in
+the browser's local timezone; missing reset times are marked explicitly.
+Click the **cswap 계정** heading to collapse or expand the whole account section;
+the browser remembers this preference after a refresh. The collapsed heading
+still shows the currently active account in green, with its usage percentages
+and time until reset below. Other accounts stay hidden until expanded.
+Refresh failures remain visible while collapsed, so cached readings are clear.
+
 ```bash
 npm start                # default port 38080
 PORT=8888 npm start      # change port
@@ -39,6 +55,7 @@ Open `http://<server-ip>:38080` in a browser:
 | `TARGET_DIR` | `$HOME` | Default workspace folder seeded on first run (managed in the UI afterwards) |
 | `CLAUDE_CMD` | `claude` | Command to run |
 | `CLAUDE_ARGS` | (none) | Extra arguments (e.g. `--permission-mode acceptEdits`) |
+| `CSWAP_CMD` | `~/.local/bin/cswap` or `cswap` on PATH | Path to the cswap executable for the sidebar account list |
 
 ### Data files (created in the app folder)
 
