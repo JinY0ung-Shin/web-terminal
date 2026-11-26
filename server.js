@@ -90,7 +90,11 @@ function parseCookies(req) {
   if (!raw) return out;
   for (const part of raw.split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i > 0) {
+      const k = part.slice(0, i).trim();
+      const v = part.slice(i + 1).trim();
+      try { out[k] = decodeURIComponent(v); } catch { out[k] = v; }
+    }
   }
   return out;
 }
@@ -264,6 +268,30 @@ app.use((req, res, next) => {
   if (!passwordSet()) return res.status(200).send(setupPage(''));
   if (isAuthed(req)) return next();
   res.status(401).send(loginPage(''));
+});
+
+app.post('/api/logout', (req, res) => {
+  const t = parseCookies(req)['ccw_sess'];
+  if (t) {
+    loginSessions.delete(sha256(t));
+    saveSessions();
+  }
+  res.clearCookie('ccw_sess');
+  res.json({ ok: true });
+});
+
+app.post('/api/password', (req, res) => {
+  const current = String((req.body && req.body.current) || '');
+  const next = String((req.body && req.body.next) || '');
+  const confirm = String((req.body && req.body.confirm) || '');
+  if (!verifyPassword(current)) return res.status(403).json({ error: '현재 비밀번호가 올바르지 않습니다.' });
+  if (next.length < 6) return res.status(400).json({ error: '새 비밀번호는 6자 이상이어야 합니다.' });
+  if (next !== confirm) return res.status(400).json({ error: '새 비밀번호가 서로 다릅니다.' });
+  setPassword(next);
+  loginSessions.clear();
+  issueSession(res);
+  console.log('[인증] 관리자 비밀번호가 변경되었습니다.');
+  res.json({ ok: true });
 });
 
 // 정적 파일 + xterm 벤더
@@ -460,29 +488,55 @@ function ensureTerm(w) {
 
 function startPty(w) {
   if (w.alive) return;
-  w.everStarted = true;
   ensureTerm(w);
   try { w.hterm.reset(); } catch {} // 새 프로세스는 깨끗한 화면·모드에서 시작
   w.encModes = {};
   w.modeTail = '';
+  if (!fs.existsSync(w.dir)) w.dir = os.homedir();
   const isShell = w.kind === 'shell';
   const cmd = isShell ? (process.env.SHELL || '/bin/bash') : CLAUDE_CMD;
   const args = isShell ? ['-l'] : CLAUDE_ARGS;
-  const p = pty.spawn(cmd, args, {
-    name: 'xterm-256color',
-    cols: w.cols, rows: w.rows,
-    cwd: w.dir,
-    env: { ...process.env, TERM: 'xterm-256color' },
-  });
+  let p;
+  try {
+    p = pty.spawn(cmd, args, {
+      name: 'xterm-256color',
+      cols: w.cols, rows: w.rows,
+      cwd: w.dir,
+      env: { ...process.env, TERM: 'xterm-256color' },
+    });
+  } catch (err) {
+    console.error(`[세션 시작 실패] ${w.id} (${cmd}):`, err.message);
+    w.alive = false;
+    broadcastTo(w.id, { t: 'data', d: `\r\n[세션 시작 실패: ${err.message}]\r\n` });
+    broadcastTo(w.id, { t: 'exit', code: 1 });
+    return;
+  }
+  w.everStarted = true;
   w.pty = p;
   w.alive = true;
+  w.outBytes = 0;
   p.onData((d) => {
+    if (!w.alive || !w.hterm) return;
     trackEncodingModes(w, d);
     w.hterm.write(d);
     broadcastTo(w.id, { t: 'data', d });
+    if (d.includes('\x07') && Date.now() - (w.lastBell || 0) > 1000) {
+      w.lastBell = Date.now();
+      broadcastAll({ t: 'bell', id: w.id });
+    }
+    w.outBytes = (w.outBytes || 0) + d.length;
+    clearTimeout(w.idleTimer);
+    w.idleTimer = setTimeout(() => {
+      const n = w.outBytes;
+      w.outBytes = 0;
+      if (w.alive && n > 200) broadcastAll({ t: 'idle', id: w.id });
+    }, 3000);
   });
   p.onExit(({ exitCode }) => {
     w.alive = false;
+    clearTimeout(w.idleTimer);
+    w.idleTimer = null;
+    if (!workspaces.has(w.id)) return;
     broadcastTo(w.id, { t: 'exit', code: exitCode });
     broadcastAll({ t: 'sessions_changed' });
   });
@@ -559,6 +613,24 @@ app.post('/api/sessions', (req, res) => {
   res.json(wsInfo(w));
 });
 
+app.put('/api/sessions/order', (req, res) => {
+  const ids = Array.isArray(req.body && req.body.ids) ? req.body.ids.map(String) : null;
+  if (!ids) return res.status(400).json({ error: '잘못된 요청입니다.' });
+  const next = new Map();
+  for (const id of ids) {
+    const w = workspaces.get(id);
+    if (w) next.set(id, w);
+  }
+  for (const [id, w] of workspaces) {
+    if (!next.has(id)) next.set(id, w);
+  }
+  workspaces.clear();
+  for (const [id, w] of next) workspaces.set(id, w);
+  persistWorkspaces();
+  broadcastAll({ t: 'sessions_changed' });
+  res.json({ ok: true });
+});
+
 // 탭 이름 바꾸기 — 빈 문자열이면 이름을 지워 다시 폴더 이름을 따라가게 한다
 app.patch('/api/sessions/:id', (req, res) => {
   const w = workspaces.get(req.params.id);
@@ -572,9 +644,15 @@ app.patch('/api/sessions/:id', (req, res) => {
 app.delete('/api/sessions/:id', (req, res) => {
   const w = workspaces.get(req.params.id);
   if (!w) return res.status(404).json({ error: '없는 세션입니다.' });
-  try { if (w.pty) w.pty.kill(); } catch {}
-  try { if (w.hterm) w.hterm.dispose(); } catch {}
+  w.alive = false;
+  clearTimeout(w.idleTimer);
+  w.idleTimer = null;
   workspaces.delete(w.id);
+  const hterm = w.hterm;
+  w.hterm = null;
+  w.ser = null;
+  try { if (w.pty) w.pty.kill(); } catch {}
+  try { if (hterm) hterm.dispose(); } catch {}
   persistWorkspaces();
   broadcastAll({ t: 'sessions_changed' });
   res.json({ ok: true });
@@ -617,6 +695,7 @@ app.post('/api/upload', express.raw({ type: () => true, limit: '30mb' }), (req, 
   const ext = path.extname(name), stem = name.slice(0, name.length - ext.length) || 'file';
   let file = path.join(dir, name);
   for (let n = 1; fs.existsSync(file) && n < 1000; n++) file = path.join(dir, `${stem}-${n}${ext}`);
+  if (fs.existsSync(file)) file = path.join(dir, `${stem}-${Date.now()}${ext}`);
 
   try { fs.writeFileSync(file, req.body, { mode: 0o644 }); }
   catch (e) { return res.status(500).json({ error: '저장 실패: ' + (e.code || '') }); }
@@ -628,7 +707,18 @@ app.post('/api/upload', express.raw({ type: () => true, limit: '30mb' }), (req, 
 // WebSocket — 클라이언트가 attach로 원하는 워크스페이스에 연결
 // ---------------------------------------------------------------------------
 const server = http.createServer(app);
-const wss = new WebSocketServer({ noServer: true });
+// 터미널 출력은 JSON으로 감싸면 ESC가 \u001b(6바이트)로 불어나고, agy처럼 크기가 바뀔 때
+// 대화 기록 전체를 다시 출력하는 프로그램은 한 번에 수~수십 MB를 쏟아낸다. 원격(태블릿)
+// 회선에서는 이 전송 시간이 곧 "다시 그리는 데 한참 걸리는" 시간이라, permessage-deflate로
+// 줄인다 (ANSI 출력은 30배 안팎으로 압축된다). 키 입력 에코 같은 작은 프레임은 압축하지
+// 않고, 압축 레벨은 낮춰 CPU 부담을 줄인다.
+const wss = new WebSocketServer({
+  noServer: true,
+  perMessageDeflate: {
+    threshold: 512,
+    zlibDeflateOptions: { level: 3 },
+  },
+});
 
 server.on('upgrade', (req, socket, head) => {
   if (!passwordSet() || !isAuthed(req)) {
@@ -693,7 +783,7 @@ setInterval(() => {
   for (const w of workspaces.values()) {
     if (!w.alive) continue;
     const cwd = liveCwd(w);
-    if (cwd !== w.lastCwd) { w.lastCwd = cwd; changed = true; }
+    if (cwd !== w.lastCwd) { w.lastCwd = cwd; w.dir = cwd; changed = true; }
   }
   if (!changed) return;
   persistWorkspaces();

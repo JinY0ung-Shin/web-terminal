@@ -30,27 +30,33 @@
   // WebGL 렌더러 — 기본 DOM 렌더러는 한 프레임마다 화면 전체 줄을 DOM으로 다시 만들어서,
   // agy처럼 크기가 바뀔 때 대화 기록 전체를 다시 출력하는 프로그램이 몰아 보내는 출력을
   // 태블릿에서 한참 걸려 그린다. WebGL을 못 쓰는 환경(애드온 미로드·컨텍스트 생성 실패)은
-  // 그대로 DOM 렌더러로 남는다. 모바일은 백그라운드에서 GL 컨텍스트를 자주 잃으므로,
-  // 잃으면 애드온을 떼어 DOM으로 물러났다가 화면에 돌아올 때 다시 붙인다.
+  // 그대로 DOM 렌더러로 남는다.
+  //
+  // 주의: 화면 배율이 정수가 아니면(1.25, 2.625 등) WebGL과 DOM 렌더러의 글자 칸 너비가
+  // 달라 같은 창에서도 cols가 달라진다 (예: 163 ↔ 167). 렌더러가 바뀌면 곧 pty 크기가
+  // 바뀌고, agy는 그때마다 대화 전체를 다시 출력한다. 그래서 GL 컨텍스트를 잃어도 DOM으로
+  // 물러나지 않고 WebGL을 곧바로 새로 붙여 칸 수를 유지하고, 그것마저 안 될 때만 DOM으로
+  // 내려가 그 페이지에서는 다시 올리지 않는다 (렌더러가 오락가락하지 않도록).
   let webgl = null;
+  let webglRetries = 3;
   function enableWebgl() {
     if (webgl || !window.WebglAddon) return;
     try {
       const addon = new WebglAddon.WebglAddon();
       addon.onContextLoss(() => {
         try { addon.dispose(); } catch {}
-        if (webgl === addon) webgl = null;
+        if (webgl !== addon) return;
+        webgl = null;
+        if (webglRetries-- > 0) setTimeout(enableWebgl, 0);
       });
       term.loadAddon(addon);
       webgl = addon;
     } catch {
       webgl = null;
+      webglRetries = 0;
     }
   }
   enableWebgl();
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') enableWebgl();
-  });
 
   // ── 상태 ─────────────────────────────────────────────────────────────────
   let ws = null;
@@ -58,6 +64,8 @@
   let pingTimer = null;
   let sessions = [];                 // [{id, dir, name, alive}]
   let activeId = localStorage.getItem('ccw_active') || null;
+  const unreadTabs = new Set();
+  let reordering = false;
 
   const dot = $('dot'), conn = $('conn'), exitbar = $('exitbar');
 
@@ -346,7 +354,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ kind: 'shell' }),
       });
-      const data = await r.json();
+      if (r.status === 401) { location.reload(); return; }
+      const data = await r.json().catch(() => ({}));
       if (!r.ok) { alert(data.error || '추가 실패'); return; }
       await refreshSessions();
       attach(data.id);
@@ -378,11 +387,65 @@
   }
 
   function renderSidebar() {
+    if (reordering) return;
     sblist.innerHTML = '';
     for (const s of sessions) {
       const item = document.createElement('div');
       item.className = 'sb-item' + (s.id === activeId ? ' active' : '');
+      item.dataset.id = s.id;
       item.title = s.cwd || s.dir;
+
+      const drag = document.createElement('span');
+      drag.className = 'sb-drag';
+      drag.textContent = '⋮⋮';
+      drag.title = '드래그하여 순서 변경';
+      drag.addEventListener('click', (e) => e.stopPropagation());
+      drag.addEventListener('pointerdown', (e) => {
+        if (sessions.length < 2) return;
+        e.stopPropagation();
+        e.preventDefault();
+        reordering = true;
+        item.classList.add('dragging');
+        try { drag.setPointerCapture(e.pointerId); } catch {}
+
+        const onMove = (ev) => {
+          const items = [...sblist.children].filter((el) => el !== item);
+          for (const other of items) {
+            const r = other.getBoundingClientRect();
+            const mid = r.top + r.height / 2;
+            if (ev.clientY < mid) {
+              if (item.nextSibling !== other) sblist.insertBefore(item, other);
+              return;
+            }
+          }
+          sblist.appendChild(item);
+        };
+
+        const onEnd = async () => {
+          drag.removeEventListener('pointermove', onMove);
+          drag.removeEventListener('pointerup', onEnd);
+          drag.removeEventListener('pointercancel', onEnd);
+          item.classList.remove('dragging');
+          reordering = false;
+          const ids = [...sblist.children].map((el) => el.dataset.id).filter(Boolean);
+          const changed = ids.length === sessions.length && ids.some((id, idx) => sessions[idx].id !== id);
+          if (!changed) return;
+          const map = new Map(sessions.map((x) => [x.id, x]));
+          sessions = ids.map((id) => map.get(id)).filter(Boolean);
+          try {
+            const r = await fetch('/api/sessions/order', {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ids }),
+            });
+            if (r.status === 401) { location.reload(); return; }
+          } catch {}
+        };
+
+        drag.addEventListener('pointermove', onMove);
+        drag.addEventListener('pointerup', onEnd);
+        drag.addEventListener('pointercancel', onEnd);
+      });
 
       const d = document.createElement('span');
       d.className = 'sb-dot' + (s.alive ? ' on' : '');
@@ -420,6 +483,7 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ label: next }),
           });
+          if (r.status === 401) { location.reload(); return; }
           if (!r.ok) { toast('이름 변경 실패'); return; }
         } catch { toast('이름 변경 실패 (네트워크)'); return; }
         refreshSessions();
@@ -432,11 +496,22 @@
       del.addEventListener('click', async (e) => {
         e.stopPropagation();
         if (!confirm(`"${s.name}" 탭을 닫을까요? (세션 종료)\n${s.cwd || s.dir}`)) return;
-        await fetch('/api/sessions/' + s.id, { method: 'DELETE' });
+        try {
+          const r = await fetch('/api/sessions/' + s.id, { method: 'DELETE' });
+          if (r.status === 401) { location.reload(); return; }
+          if (!r.ok) { toast('탭 삭제 실패'); return; }
+        } catch { toast('탭 삭제 실패 (네트워크)'); return; }
         refreshSessions();
       });
 
-      item.append(d, body, ren, del);
+      item.append(drag, d, body);
+      if (unreadTabs.has(s.id)) {
+        const badge = document.createElement('span');
+        badge.className = 'sb-badge';
+        badge.title = '작업 완료 / 새 알림';
+        item.append(badge);
+      }
+      item.append(ren, del);
       item.addEventListener('click', () => attach(s.id));
       sblist.appendChild(item);
     }
@@ -452,6 +527,7 @@
 
   function attach(id) {
     activeId = id;
+    unreadTabs.delete(id);
     localStorage.setItem('ccw_active', id);
     renderSidebar();
     updateTitle();
@@ -488,6 +564,7 @@
         case 'hello': {
           term.reset();
           exitbar.classList.add('hidden');
+          updateScrollBottomBtn();
           // 이름은 서버가 정해서 준다 (사용자가 붙인 이름 > 현재 폴더 이름)
           const base = m.name || (m.cwd || m.dir || '').split('/').filter(Boolean).pop() || 'claude';
           const nm = (m.kind === 'shell' ? '$ ' : '') + base;
@@ -501,6 +578,7 @@
         case 'reset':
           term.reset();
           exitbar.classList.add('hidden');
+          updateScrollBottomBtn();
           break;
         case 'exit':
           exitbar.classList.remove('hidden');
@@ -510,6 +588,10 @@
           break;
         case 'attach_error':
           refreshSessions();
+          break;
+        case 'bell':
+        case 'idle':
+          handleTabAlert(m.id, m.t);
           break;
       }
     };
@@ -668,9 +750,11 @@
       if (!selectMode) return;
       e.stopPropagation();
       anchor = null;
-      // 실제 선택이 만들어졌으면 임무 완료 — 모드 자동 종료
-      // (복사·토스트는 onSelectionChange 자동 복사가 이어서 처리)
-      if (dragged && term.hasSelection()) setSelectMode(false);
+      // 실제 선택이 만들어졌으면 임무 완료 — 모드 자동 종료 후 복사
+      if (dragged && term.hasSelection()) {
+        setSelectMode(false);
+        scheduleAutoCopy();
+      }
     }, true);
     termEl.addEventListener('pointercancel', () => { anchor = null; }, true);
 
@@ -776,6 +860,12 @@
   }
 
   document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      e.stopPropagation();
+      openSearch();
+      return;
+    }
     if (e.key !== 'Tab' || !e.ctrlKey || e.altKey || e.metaKey) return;
     e.preventDefault();
     e.stopPropagation();
@@ -805,7 +895,8 @@
 
   // 경로를 입력 중인 곳(입력창 or 터미널)에 끼워 넣음
   function insertPathRef(p) {
-    typeText((/\s/.test(p) ? `'${p}'` : p) + ' ');
+    const quoted = /[\s'"]/.test(p) ? `'${p.replace(/'/g, `'\\''`)}'` : p;
+    typeText(quoted + ' ');
   }
 
   function typeText(t) {
@@ -829,6 +920,7 @@
           },
           body: f,
         });
+        if (r.status === 401) { location.reload(); return; }
         const data = await r.json().catch(() => ({}));
         if (!r.ok) { toast(data.error || `업로드 실패 (${r.status})`); continue; }
         insertPathRef(data.path);
@@ -906,15 +998,19 @@
   pasteBtn.addEventListener('pointerdown', (e) => e.preventDefault());
   pasteBtn.addEventListener('click', pasteFromClipboard);
 
-  // 터미널에서 드래그로 선택하면 자동 복사
+  // 터미널에서 드래그로 선택하면 자동 복사 (블록 선택 모드 중에는 드래그 완료 후 복사)
+  let skipAutoCopy = false;
   let selTimer = null;
-  term.onSelectionChange(() => {
+  function scheduleAutoCopy() {
     clearTimeout(selTimer);
     selTimer = setTimeout(() => {
       const sel = term.getSelection();
       if (!sel || !(navigator.clipboard && navigator.clipboard.writeText)) return;
       navigator.clipboard.writeText(sel).then(() => toast('선택 영역 복사됨'), () => {});
     }, 350);
+  }
+  term.onSelectionChange(() => {
+    if (!selectMode && !skipAutoCopy) scheduleAutoCopy();
   });
 
   // ── 화면 꺼짐 방지 (Wake Lock) ───────────────────────────────────────────
@@ -985,6 +1081,189 @@
 
   // ── 재시작 ───────────────────────────────────────────────────────────────
   $('restart').addEventListener('click', () => send({ t: 'restart' }));
+
+  // ── 맨 아래로 스크롤 버튼 ────────────────────────────────────────────────
+  const scrollBottomBtn = $('scrollBottomBtn');
+  function updateScrollBottomBtn() {
+    const buf = term.buffer.active;
+    const show = buf.type === 'normal' && buf.viewportY < buf.baseY;
+    scrollBottomBtn.classList.toggle('hidden', !show);
+  }
+  term.onScroll(updateScrollBottomBtn);
+  term.onWriteParsed(updateScrollBottomBtn);
+  scrollBottomBtn.addEventListener('click', () => {
+    term.scrollToBottom();
+    updateScrollBottomBtn();
+    if (!composerOn) term.focus();
+  });
+
+  // ── 터미널 출력 검색 ─────────────────────────────────────────────────────
+  const searchBar = $('searchBar'), searchInput = $('searchInput'), searchCount = $('searchCount');
+  let searchMatches = [];
+  let searchIdx = -1;
+
+  function findMatches(query) {
+    searchMatches = [];
+    searchIdx = -1;
+    if (!query) {
+      searchCount.textContent = '0/0';
+      term.clearSelection();
+      return;
+    }
+    const q = query.toLowerCase();
+    const buf = term.buffer.active;
+    for (let row = 0; row < buf.length; row++) {
+      const line = buf.getLine(row);
+      if (!line) continue;
+      const text = line.translateToString(true).toLowerCase();
+      let from = 0;
+      while ((from = text.indexOf(q, from)) !== -1) {
+        searchMatches.push({ row, col: from, len: query.length });
+        from += Math.max(1, q.length);
+      }
+    }
+    if (searchMatches.length) {
+      // 현재 뷰포트 근처 또는 마지막 매치부터 시작
+      searchIdx = searchMatches.length - 1;
+      selectMatch(searchIdx);
+    } else {
+      searchCount.textContent = '0/0';
+      term.clearSelection();
+    }
+  }
+
+  function selectMatch(idx) {
+    if (!searchMatches.length) return;
+    searchIdx = ((idx % searchMatches.length) + searchMatches.length) % searchMatches.length;
+    const m = searchMatches[searchIdx];
+    searchCount.textContent = `${searchIdx + 1}/${searchMatches.length}`;
+    term.scrollToLine(Math.max(0, m.row - Math.floor(term.rows / 3)));
+    skipAutoCopy = true;
+    term.select(m.col, m.row, m.len);
+    skipAutoCopy = false;
+  }
+
+  function openSearch() {
+    searchBar.classList.remove('hidden');
+    scheduleResize();
+    searchInput.focus();
+    searchInput.select();
+    if (searchInput.value) findMatches(searchInput.value);
+  }
+
+  function closeSearch() {
+    searchBar.classList.add('hidden');
+    term.clearSelection();
+    scheduleResize();
+    if (!composerOn) term.focus();
+  }
+
+  $('searchBtn').addEventListener('click', () => {
+    if (searchBar.classList.contains('hidden')) openSearch();
+    else closeSearch();
+  });
+  $('searchClose').addEventListener('click', closeSearch);
+  $('searchPrev').addEventListener('click', () => selectMatch(searchIdx - 1));
+  $('searchNext').addEventListener('click', () => selectMatch(searchIdx + 1));
+  searchInput.addEventListener('input', () => findMatches(searchInput.value));
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (!searchMatches.length) findMatches(searchInput.value);
+      else selectMatch(searchIdx + (e.shiftKey ? -1 : 1));
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeSearch();
+    }
+  });
+
+  // ── 작업 완료 / 벨 알림 ──────────────────────────────────────────────────
+  const notifyBtn = $('notifyBtn');
+  let notifyOn = localStorage.getItem('ccw_notify') === '1';
+  function applyNotifyBtn() {
+    notifyBtn.classList.toggle('toggled', notifyOn);
+  }
+  applyNotifyBtn();
+  notifyBtn.addEventListener('click', async () => {
+    notifyOn = !notifyOn;
+    if (notifyOn && 'Notification' in window && Notification.permission === 'default') {
+      try { await Notification.requestPermission(); } catch {}
+    }
+    if (notifyOn && 'Notification' in window && Notification.permission === 'denied') {
+      toast('브라우저 알림 권한이 차단되어 있습니다 (사이드바 배지는 표시됨)');
+    } else {
+      toast(notifyOn ? '작업 완료 알림 켜짐' : '작업 완료 알림 꺼짐');
+    }
+    localStorage.setItem('ccw_notify', notifyOn ? '1' : '0');
+    applyNotifyBtn();
+  });
+
+  function handleTabAlert(id, kind) {
+    if (!id) return;
+    if (id === activeId && !document.hidden) return;
+    if (!unreadTabs.has(id)) {
+      unreadTabs.add(id);
+      renderSidebar();
+    }
+    if (notifyOn && 'Notification' in window && Notification.permission === 'granted') {
+      const s = sessions.find((x) => x.id === id);
+      const label = s ? s.name : '터미널';
+      const body = kind === 'bell' ? '벨 알림이 발생했습니다' : '작업이 완료되었거나 입력을 기다리고 있습니다';
+      try {
+        const n = new Notification(`${label} — 웹 터미널`, { body, tag: 'ccw-' + id });
+        n.onclick = () => { window.focus(); attach(id); n.close(); };
+      } catch {}
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && activeId && unreadTabs.delete(activeId)) {
+      renderSidebar();
+    }
+  });
+
+  // ── 로그아웃 / 비밀번호 변경 ─────────────────────────────────────────────
+  $('logoutBtn').addEventListener('click', async () => {
+    if (!confirm('현재 기기에서 로그아웃할까요?')) return;
+    try { await fetch('/api/logout', { method: 'POST' }); } catch {}
+    location.reload();
+  });
+
+  const pwModal = $('pwModal'), pwForm = $('pwForm'), pwErr = $('pwErr');
+  const pwCurrent = $('pwCurrent'), pwNext = $('pwNext'), pwConfirm = $('pwConfirm');
+  function closePwModal() {
+    pwModal.classList.add('hidden');
+    pwForm.reset();
+    pwErr.textContent = '';
+  }
+  $('pwBtn').addEventListener('click', () => {
+    pwErr.textContent = '';
+    pwModal.classList.remove('hidden');
+    if (narrow()) openDrawer(false);
+    pwCurrent.focus();
+  });
+  $('pwCancel').addEventListener('click', closePwModal);
+  pwModal.addEventListener('click', (e) => { if (e.target === pwModal) closePwModal(); });
+  pwForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    pwErr.textContent = '';
+    if (pwNext.value.length < 6) { pwErr.textContent = '새 비밀번호는 6자 이상이어야 합니다.'; return; }
+    if (pwNext.value !== pwConfirm.value) { pwErr.textContent = '새 비밀번호가 서로 다릅니다.'; return; }
+    try {
+      const r = await fetch('/api/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current: pwCurrent.value, next: pwNext.value, confirm: pwConfirm.value }),
+      });
+      if (r.status === 401) { location.reload(); return; }
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { pwErr.textContent = data.error || '비밀번호 변경에 실패했습니다.'; return; }
+      closePwModal();
+      toast('비밀번호가 변경되었습니다');
+    } catch {
+      pwErr.textContent = '네트워크 오류가 발생했습니다.';
+    }
+  });
 
   // ── 시작 ─────────────────────────────────────────────────────────────────
   // PWA 서비스워커 (설치 요건 — HTTPS/localhost에서만 동작)

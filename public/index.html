@@ -35,6 +35,10 @@
       <div id="cswapList" aria-label="cswap 계정 목록"></div>
     </section>
     <button id="addWs">＋ 새 쉘</button>
+    <div class="sb-footer">
+      <button id="pwBtn" type="button" title="관리자 비밀번호 변경">🔑 비밀번호</button>
+      <button id="logoutBtn" type="button" title="현재 기기에서 로그아웃">로그아웃</button>
+    </div>
   </aside>
   <div id="scrim" class="hidden"></div>
 
@@ -45,13 +49,25 @@
       <span id="title">claude</span>
       <span id="conn" class="muted"></span>
       <span class="spacer"></span>
+      <button id="searchBtn" class="hbtn" title="터미널 검색 (Ctrl+Shift+F)">🔍</button>
+      <button id="notifyBtn" class="hbtn" title="작업 완료 알림 켜기/끄기">🔔</button>
       <button id="selBtn" class="hbtn" title="블록 선택 — 드래그한 범위를 복사">🔲</button>
       <button id="wakeBtn" class="hbtn" title="화면 꺼짐 방지 켜기/끄기">🔆</button>
       <button id="fontMinus" class="hbtn" title="글자 작게">A−</button>
       <button id="fontPlus" class="hbtn" title="글자 크게">A+</button>
     </header>
 
-    <div id="term"></div>
+    <div id="searchBar" class="hidden" role="search">
+      <input id="searchInput" type="search" placeholder="터미널 출력 검색…" autocomplete="off" spellcheck="false">
+      <span id="searchCount">0/0</span>
+      <button id="searchPrev" type="button" title="이전 결과 (Shift+Enter)">▲</button>
+      <button id="searchNext" type="button" title="다음 결과 (Enter)">▼</button>
+      <button id="searchClose" type="button" title="닫기 (Esc)">✕</button>
+    </div>
+
+    <div id="term">
+      <button id="scrollBottomBtn" class="hidden" type="button" title="맨 아래로 이동">↓ 맨 아래</button>
+    </div>
 
     <div id="exitbar" class="hidden">
       <span>세션이 종료되었습니다</span>
@@ -85,6 +101,20 @@
       <input type="file" id="fileInput" multiple hidden>
     </footer>
   </div>
+</div>
+
+<div id="pwModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="pwModalTitle">
+  <form id="pwForm" class="modal-box">
+    <h3 id="pwModalTitle">🔑 비밀번호 변경</h3>
+    <p id="pwErr" class="pw-err"></p>
+    <input id="pwCurrent" type="password" placeholder="현재 비밀번호" autocomplete="current-password" required>
+    <input id="pwNext" type="password" placeholder="새 비밀번호 (6자 이상)" autocomplete="new-password" required>
+    <input id="pwConfirm" type="password" placeholder="새 비밀번호 확인" autocomplete="new-password" required>
+    <div class="modal-actions">
+      <button id="pwCancel" type="button">취소</button>
+      <button id="pwSubmit" type="submit" class="primary">변경</button>
+    </div>
+  </form>
 </div>
 
 <div id="toast"></div>

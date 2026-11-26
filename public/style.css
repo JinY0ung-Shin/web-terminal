@@ -169,12 +169,36 @@ html, body {
 .sb-item {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 8px 8px 14px;
+  gap: 6px;
+  padding: 8px 8px 8px 6px;
   cursor: pointer;
   font-size: 14px;
   border-left: 3px solid transparent;
   user-select: none;
+}
+.sb-item.dragging {
+  opacity: 0.55;
+  background: #21262d;
+}
+.sb-drag {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 6px 4px;
+  cursor: grab;
+  touch-action: none;
+  opacity: 0.45;
+  line-height: 1;
+}
+.sb-item:hover .sb-drag { opacity: 0.9; }
+.sb-drag:active { cursor: grabbing; }
+.sb-badge {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
 }
 .sb-item:hover { background: #1c2128; }
 .sb-item.active {
@@ -240,8 +264,7 @@ html, body {
 
 #addWs {
   flex: 0 0 auto;
-  margin: 8px;
-  margin-bottom: max(8px, env(safe-area-inset-bottom));
+  margin: 8px 8px 6px;
   padding: 10px;
   background: transparent;
   border: 1px dashed var(--border);
@@ -251,6 +274,26 @@ html, body {
   cursor: pointer;
 }
 #addWs:hover { color: var(--fg); border-color: var(--muted); }
+
+.sb-footer {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 6px;
+  padding: 0 8px max(8px, env(safe-area-inset-bottom));
+}
+.sb-footer button {
+  flex: 1 1 0;
+  padding: 7px 6px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sb-footer button:hover { color: var(--fg); background: #1c2128; }
+#logoutBtn:hover { color: #f85149; border-color: #6e2c2c; }
 
 #scrim {
   position: fixed;
@@ -319,6 +362,49 @@ header {
 .hbtn:active { background: var(--border); }
 .hbtn.toggled { border-color: var(--accent); color: var(--accent); }
 
+/* ── 검색 바 ──────────────────────────────────────── */
+#searchBar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+#searchBar.hidden { display: none; }
+#searchInput {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--fg);
+  padding: 6px 10px;
+  font-size: 14px;
+  outline: none;
+}
+#searchInput:focus { border-color: var(--accent); }
+#searchCount {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 36px;
+  text-align: center;
+}
+#searchBar button {
+  flex: 0 0 auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--fg);
+  border-radius: 6px;
+  padding: 5px 9px;
+  font-size: 12px;
+  cursor: pointer;
+}
+#searchBar button:active { background: var(--border); }
+
 /* ── 터미널 ───────────────────────────────────────── */
 #term {
   flex: 1 1 auto;
@@ -327,6 +413,25 @@ header {
   position: relative;
 }
 #term .xterm { height: 100%; }
+
+#scrollBottomBtn {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  z-index: 15;
+  background: rgba(22, 27, 34, 0.92);
+  border: 1px solid var(--border);
+  color: var(--fg);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+  touch-action: manipulation;
+}
+#scrollBottomBtn:hover { border-color: var(--accent); color: var(--accent); }
+#scrollBottomBtn.hidden { display: none; }
 
 /* 블록 선택 모드: 터치 제스처를 스크롤 대신 선택에 사용 */
 #term.selecting { touch-action: none; }
@@ -575,4 +680,21 @@ body.no-composer #enterSendWrap { display: none; }
   border-color: var(--accent);
   color: #fff;
   font-weight: 600;
+}
+
+#pwForm input {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--fg);
+  padding: 10px 12px;
+  font-size: 15px;
+  outline: none;
+}
+#pwForm input:focus { border-color: var(--accent); }
+.pw-err {
+  margin: 0;
+  min-height: 16px;
+  font-size: 13px;
+  color: #f85149;
 }
