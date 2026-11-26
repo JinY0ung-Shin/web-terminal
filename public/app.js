@@ -27,6 +27,31 @@
   term.loadAddon(fit);
   term.open($('term'));
 
+  // WebGL 렌더러 — 기본 DOM 렌더러는 한 프레임마다 화면 전체 줄을 DOM으로 다시 만들어서,
+  // agy처럼 크기가 바뀔 때 대화 기록 전체를 다시 출력하는 프로그램이 몰아 보내는 출력을
+  // 태블릿에서 한참 걸려 그린다. WebGL을 못 쓰는 환경(애드온 미로드·컨텍스트 생성 실패)은
+  // 그대로 DOM 렌더러로 남는다. 모바일은 백그라운드에서 GL 컨텍스트를 자주 잃으므로,
+  // 잃으면 애드온을 떼어 DOM으로 물러났다가 화면에 돌아올 때 다시 붙인다.
+  let webgl = null;
+  function enableWebgl() {
+    if (webgl || !window.WebglAddon) return;
+    try {
+      const addon = new WebglAddon.WebglAddon();
+      addon.onContextLoss(() => {
+        try { addon.dispose(); } catch {}
+        if (webgl === addon) webgl = null;
+      });
+      term.loadAddon(addon);
+      webgl = addon;
+    } catch {
+      webgl = null;
+    }
+  }
+  enableWebgl();
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') enableWebgl();
+  });
+
   // ── 상태 ─────────────────────────────────────────────────────────────────
   let ws = null;
   let retryMs = 800;

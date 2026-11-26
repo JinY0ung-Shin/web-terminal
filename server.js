@@ -271,6 +271,7 @@ const vendor = {
   '/vendor/xterm.js': require.resolve('@xterm/xterm'),
   '/vendor/xterm.css': path.join(path.dirname(require.resolve('@xterm/xterm')), '..', 'css', 'xterm.css'),
   '/vendor/addon-fit.js': require.resolve('@xterm/addon-fit'),
+  '/vendor/addon-webgl.js': require.resolve('@xterm/addon-webgl'),
 };
 for (const [route, file] of Object.entries(vendor)) {
   app.get(route, (_req, res) => res.sendFile(file));
