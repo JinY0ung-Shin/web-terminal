@@ -859,12 +859,30 @@
     toast((next.kind === 'shell' ? '$ ' : '') + next.name);
   }
 
+  //
+  // Android 태블릿의 설치 앱에서는 Ctrl+Tab이 동작하지 않는다 (2026-11 확인 — 앱 코드가 아니라
+  // 기기/브라우저 쪽 문제로, keyup 폴백·수식키 직접 추적 모두 효과 없었음). 그래서 왼손만으로
+  // 누를 수 있는 Ctrl+Shift+W(다음 탭) / Ctrl+Shift+Q(이전 탭)를 같은 동작의 단축키로 둔다
+  // (사용자 지정). 주의: 설치 앱이 아닌 일반 브라우저 탭에서는 Ctrl+Shift+W가 브라우저의
+  // '창 닫기'라 페이지에 오지 않는다. Shift를 놓치면 Ctrl+W(단어 삭제)가 터미널로 들어간다.
+  // 한글 자판 상태에서도 잡히도록 e.key 대신 물리 키 위치(e.code)를 우선 본다.
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
       e.preventDefault();
       e.stopPropagation();
       openSearch();
       return;
+    }
+    if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
+      const k = e.key.toLowerCase();
+      const fwd = e.code === 'KeyW' || (!e.code && k === 'w');
+      const back = e.code === 'KeyQ' || (!e.code && k === 'q');
+      if (fwd || back) {
+        e.preventDefault();
+        e.stopPropagation();
+        cycleTab(fwd ? 1 : -1);
+        return;
+      }
     }
     if (e.key !== 'Tab' || !e.ctrlKey || e.altKey || e.metaKey) return;
     e.preventDefault();
