@@ -637,15 +637,21 @@
   // 범위 선택에 쓰인다 (아래 "블록 선택 모드" 블록 참고)
   let selectMode = false;
 
-  // ── 터치 스크롤 브리지 ───────────────────────────────────────────────────
-  // Claude Code 같은 TUI는 대체 화면(alt screen)에서 마우스 트래킹으로 자체
-  // 스크롤을 처리하므로, 터치 스와이프가 (비어 있는) xterm 스크롤백만 긁고
-  // 앱에는 전달되지 않아 이전 출력을 볼 수 없음. 터치 이동을 합성 wheel
-  // 이벤트로 바꿔 xterm에 넣어주면 ① 마우스 트래킹 앱(claude)엔 휠 마우스
-  // 리포트로 전달되고 ② 그 외 TUI(less/vim)엔 xterm이 방향키로 변환해 준다.
+  // ── 터치 스크롤 ─────────────────────────────────────────────────────────
+  // 터치 스와이프를 두 갈래로 처리한다.
+  //  ① 휠 브리지 — Claude Code 같은 TUI는 대체 화면(alt screen)에서 마우스 트래킹으로
+  //     자체 스크롤을 처리하므로, 터치 이동을 합성 wheel 이벤트로 바꿔 xterm에 넣어준다.
+  //     마우스 트래킹 앱(claude)엔 휠 마우스 리포트로 전달되고, 그 외 TUI(less/vim)엔
+  //     xterm이 방향키로 변환해 준다.
+  //  ② 스크롤백 — 평범한 쉘 화면(일반 버퍼)은 xterm 스크롤백을 직접 굴린다. xterm 6.0의
+  //     뷰포트는 자체 스크롤바 구현이라 브라우저 네이티브 터치 스크롤이 먹지 않고,
+  //     xterm에도 터치 처리가 없어서 직접 해 주지 않으면 스와이프로 이전 출력을 볼 수 없다.
+  //     손을 뗀 뒤에는 관성으로 조금 더 굴러간다.
   {
     const termEl = $('term');
     let panY = null, panLine = 16;
+    let lastY = 0, lastT = 0, vel = 0;      // 관성용: 마지막 터치 위치·시각, 속도(px/ms)
+    let flingRaf = 0;
 
     // 휠을 앱으로 넘겨야 하는 상태인지. alt 버퍼면 당연히 그렇고, 일반 버퍼라도 앱이
     // 마우스 트래킹을 켜 뒀으면 휠은 앱 몫이다 (less/htop처럼 alt 없이 트래킹만
@@ -653,22 +659,59 @@
     const wheelBridge = () =>
       term.buffer.active.type === 'alternate' || term.modes.mouseTrackingMode !== 'none';
 
+    const stopFling = () => {
+      if (flingRaf) cancelAnimationFrame(flingRaf);
+      flingRaf = 0;
+    };
+
+    function startFling() {
+      let acc = 0, prev = performance.now();
+      const tick = (now) => {
+        flingRaf = 0;
+        const dt = Math.min(64, now - prev);
+        prev = now;
+        acc += vel * dt;
+        vel *= Math.exp(-dt / 325);           // 감속 (시간 상수 325ms)
+        const steps = Math.trunc(acc / panLine);
+        if (steps) {
+          acc -= steps * panLine;
+          term.scrollLines(steps);
+        }
+        const buf = term.buffer.active;
+        const atEdge = vel < 0 ? buf.viewportY <= 0 : buf.viewportY >= buf.baseY;
+        if (Math.abs(vel) < 0.05 || atEdge || wheelBridge()) return;
+        flingRaf = requestAnimationFrame(tick);
+      };
+      flingRaf = requestAnimationFrame(tick);
+    }
+
     termEl.addEventListener('touchstart', (e) => {
+      stopFling();
       panY = null;
-      if (selectMode) return; // 블록 선택 모드: 팬 → 휠 변환 중지
+      if (selectMode) return; // 블록 선택 모드: 스와이프는 선택에 쓰인다
       if (e.touches.length !== 1) return;
-      if (!wheelBridge()) return; // 스크롤백이 있는 평범한 쉘은 네이티브 스크롤 유지
-      panY = e.touches[0].clientY;
+      panY = lastY = e.touches[0].clientY;
+      lastT = e.timeStamp;
+      vel = 0;
       panLine = Math.max(8, termEl.clientHeight / (term.rows || 24));
     }, { passive: true });
     termEl.addEventListener('touchmove', (e) => {
       if (panY == null || selectMode) return;
-      if (!wheelBridge()) { panY = null; return; }
       e.preventDefault(); // 페이지 스크롤/바운스 방지
       const t = e.touches[0];
+      const dt = e.timeStamp - lastT;
+      if (dt > 0) {
+        vel = 0.7 * ((lastY - t.clientY) / dt) + 0.3 * vel;
+        lastY = t.clientY;
+        lastT = e.timeStamp;
+      }
       const steps = Math.trunc((panY - t.clientY) / panLine); // 손가락 위로 = 아래로 스크롤
       if (!steps) return;
       panY -= steps * panLine;
+      if (!wheelBridge()) {
+        term.scrollLines(steps);
+        return;
+      }
       const target = term.element.querySelector('.xterm-screen') || termEl;
       const dir = steps > 0 ? 1 : -1;
       // 줄 단위(deltaMode:1)로 보내야 xterm의 픽셀 감쇠(|ΔY|<50 → ×0.3) 없이
@@ -681,7 +724,14 @@
         }));
       }
     }, { passive: false });
-    termEl.addEventListener('touchend', () => { panY = null; }, { passive: true });
+    termEl.addEventListener('touchend', (e) => {
+      const panning = panY != null;
+      panY = null;
+      // 손가락을 멈췄다 떼면(마지막 이동 후 80ms 초과) 관성 없이 그 자리에 선다
+      if (!panning || selectMode || wheelBridge()) return;
+      if (e.timeStamp - lastT > 80 || Math.abs(vel) < 0.3) return;
+      startFling();
+    }, { passive: true });
     termEl.addEventListener('touchcancel', () => { panY = null; }, { passive: true });
   }
 
